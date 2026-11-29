@@ -1,0 +1,32 @@
+# Dependencies and build output
+node_modules/
+dist/
+web/dist/
+web/node_modules/
+*.tsbuildinfo
+
+# Secrets. .env holds the database password and the Places key — the box
+# keeps its own copy and no deploy ever touches it.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Harvest output. These are hundreds of megabytes and they live on your
+# laptop, not in the repo — emails.csv in particular never leaves it.
+*emails*.csv
+*crawl-queue*.csv
+*.osm.pbf
+*.jsonl
+
+# Backups the fix scripts leave behind
+*.bak
+*.bak-*
+
+# Archives we passed around while building this
+*.tgz
+*.zip
+
+.DS_Store

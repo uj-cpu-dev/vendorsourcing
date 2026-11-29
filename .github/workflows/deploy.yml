@@ -1,0 +1,287 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to run"
+        type: choice
+        default: deploy
+        options: [deploy, plan, status, rollback, stop, start]
+      service_logs:
+        description: "Service name (api / worker), to fetch its journal instead"
+        type: string
+        default: ""
+      skip_tests:
+        description: "Deploy without waiting for the suite (emergencies only)"
+        type: boolean
+        default: false
+
+# Two pushes landing together would both check out, both build, and race each
+# other through deploy.sh on one box. This queues them instead.
+concurrency:
+  group: deploy-vendorsourcing
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # ───────────────────────────────────────────────────────────────────
+  # The suite lives here, not on the box.
+  #
+  # On the box each test process peaks near 745MB against 1834MB total with
+  # no swap, and on 28 Nov the kernel SIGKILLed four of them mid-deploy —
+  # which deploy.sh correctly read as a test failure and refused to ship.
+  # A GitHub runner has 16GB. Postgres below is a throwaway container, so the
+  # suite also stops pointing at the live database, which it does on the box
+  # because TEST_DATABASE_URL has never been set.
+  # ───────────────────────────────────────────────────────────────────
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # A push or PR always runs the suite. A manual run only does when it is
+    # actually deploying — nobody needs 25 minutes of Postgres to read a
+    # journal or ask which commit is live.
+    if: >-
+      ${{ github.event_name != 'workflow_dispatch'
+          || (inputs.service_logs == ''
+              && (inputs.action == 'deploy' || inputs.action == '')) }}
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      DATABASE_URL: postgres://vendorsourcing:testpw@localhost:5432/vendorsourcing
+      APP_DATABASE_URL: postgres://app:testpw@localhost:5432/vendorsourcing
+      OWNER_DATABASE_URL: postgres://vendorsourcing:testpw@localhost:5432/vendorsourcing
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - run: npm ci
+
+      - name: Roles and database
+        # The roles are not in the migrations — they are created once by hand
+        # on a real box — so CI has to make them before anything will apply.
+        # `app` is the RLS-bound role the API uses; `vendorsourcing` owns the
+        # tables. Both must exist with these exact names.
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
+          psql -v ON_ERROR_STOP=1 <<'SQL'
+          do $$ begin
+            if not exists (select 1 from pg_roles where rolname = 'vendorsourcing') then
+              create role vendorsourcing login password 'testpw' createdb createrole;
+            end if;
+            if not exists (select 1 from pg_roles where rolname = 'app') then
+              create role app login password 'testpw';
+            end if;
+          end $$;
+          SQL
+          createdb -O vendorsourcing vendorsourcing
+          psql -d vendorsourcing -v ON_ERROR_STOP=1 \
+            -c 'create extension if not exists citext' \
+            -c 'create extension if not exists pgcrypto'
+
+      - name: Apply migrations
+        # Prefers whatever the repo already uses. The fallback is a plain
+        # ordered psql loop, which is what deploy.sh does in substance.
+        run: |
+          if [ -x infra/scripts/migrate.sh ]; then
+            echo "using infra/scripts/migrate.sh"
+            ./infra/scripts/migrate.sh
+          else
+            echo "applying db/migrations/*.sql in order"
+            for f in db/migrations/*.sql; do
+              printf '  %s\n' "$(basename "$f")"
+              PGPASSWORD=testpw psql -v ON_ERROR_STOP=1 \
+                -U vendorsourcing -h localhost -d vendorsourcing -q -f "$f"
+            done
+          fi
+
+      - name: Environment file
+        # env.ts validates on import, so the suite needs a .env even though
+        # nothing in it reaches a real service.
+        run: |
+          if [ -f .env.example ]; then
+            cp .env.example .env
+          else
+            : > .env
+          fi
+          {
+            echo "DATABASE_URL=$DATABASE_URL"
+            echo "APP_DATABASE_URL=$APP_DATABASE_URL"
+            echo "OWNER_DATABASE_URL=$OWNER_DATABASE_URL"
+            echo "NODE_ENV=test"
+          } >> .env
+          echo "  .env has $(wc -l < .env) lines"
+
+      - name: Build
+        run: npm run build
+
+      - name: Build the frontend
+        run: cd web && npm ci && npm run build
+
+      - name: Test
+        run: npm test
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### tests"
+            echo ""
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| commit | \`${GITHUB_SHA:0:12}\` |"
+            echo "| node | $(node -v) |"
+            echo "| migrations | $(ls db/migrations/*.sql | wc -l) |"
+            echo "| result | ${{ job.status }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ───────────────────────────────────────────────────────────────────
+  # Deploy over SSM. No SSH key in GitHub, and nothing added to the security
+  # group — it is locked to one home IP /32 and GitHub's runners are not in
+  # it. The SSM agent polls outward, so AWS never connects inward.
+  # ───────────────────────────────────────────────────────────────────
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: [test]
+    # Pull requests prove themselves and stop there. Only main deploys, plus
+    # anything run deliberately from the Actions tab.
+    if: >-
+      ${{ always()
+          && github.event_name != 'pull_request'
+          && (needs.test.result == 'success'
+              || needs.test.result == 'skipped'
+              || inputs.skip_tests) }}
+
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_VENDOR }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY_VENDOR }}
+      # Everything else lives in infra/ci/config.json, committed with the
+      # code. No repository variables to set, nothing to remember in a form.
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r infra/ci/requirements.txt
+
+      - name: Read the region out of config.json
+        run: |
+          REGION=$(python -c "import json;print(json.load(open('infra/ci/config.json')).get('region','us-east-1'))")
+          echo "AWS_REGION=$REGION"         >> "$GITHUB_ENV"
+          echo "AWS_DEFAULT_REGION=$REGION" >> "$GITHUB_ENV"
+          echo "region: $REGION"
+
+      - name: Check the credentials actually arrived
+        run: |
+          if [ -z "${AWS_ACCESS_KEY_ID}" ] || [ -z "${AWS_SECRET_ACCESS_KEY}" ]; then
+            echo "::error::AWS_ACCESS_KEY_VENDOR / AWS_SECRET_ACCESS_KEY_VENDOR are not set on this repository."
+            exit 1
+          fi
+          pip install awscli --quiet
+          aws sts get-caller-identity
+
+      - name: Warn if tests were skipped
+        if: ${{ inputs.skip_tests }}
+        # One line on purpose: a workflow command split across lines is not
+        # parsed as a command, it is just printed.
+        run: >-
+          echo "::warning::Deploying without the test suite. rls and leak are
+          the tests covering cross-org exposure — run them before trusting
+          this build."
+
+      - name: Service logs
+        if: ${{ inputs.service_logs != '' }}
+        run: python infra/ci/deploy.py --logs "${{ inputs.service_logs }}"
+
+      - name: Plan
+        if: ${{ inputs.service_logs == '' && inputs.action == 'plan' }}
+        run: python infra/ci/deploy.py --plan
+
+      - name: Status
+        if: ${{ inputs.service_logs == '' && inputs.action == 'status' }}
+        run: python infra/ci/deploy.py --status
+
+      - name: Rollback
+        if: ${{ inputs.service_logs == '' && inputs.action == 'rollback' }}
+        run: python infra/ci/deploy.py --rollback
+
+      - name: Stop the services
+        if: ${{ inputs.service_logs == '' && inputs.action == 'stop' }}
+        run: python infra/ci/deploy.py --stop
+
+      - name: Start the services
+        if: ${{ inputs.service_logs == '' && inputs.action == 'start' }}
+        run: python infra/ci/deploy.py --start
+
+      - name: Deploy
+        if: ${{ inputs.service_logs == '' && (inputs.action == 'deploy' || inputs.action == '') }}
+        run: python infra/ci/deploy.py
+
+      # ─────────────────────────────────────────────────────────────
+      # Where things stand afterwards. Runs even when the deploy failed,
+      # because a failed deploy is exactly when you want to know which
+      # commit is live and whether the services came back.
+      # ─────────────────────────────────────────────────────────────
+      - name: Afterwards
+        if: ${{ always() && inputs.service_logs == '' && inputs.action != 'stop' }}
+        continue-on-error: true
+        run: |
+          python infra/ci/deploy.py --status 2>&1 | tee status.txt
+          {
+            echo "### vendorsourcing"
+            echo ""
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| deployed | \`${GITHUB_SHA:0:12}\` |"
+            echo "| action | ${{ inputs.action || 'deploy' }} |"
+            echo "| tests | ${{ needs.test.result }} |"
+            echo "| result | ${{ job.status }} |"
+            echo ""
+            echo "<details><summary>Box status</summary>"
+            echo ""
+            echo '```'
+            cat status.txt
+            echo '```'
+            echo ""
+            echo "</details>"
+            echo ""
+            echo "Check from your laptop, never from the box — AWS does not"
+            echo "hairpin, so the public address times out from there:"
+            echo ""
+            echo '```'
+            echo "curl -i https://app.minimaxproperties.com/api/health"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
