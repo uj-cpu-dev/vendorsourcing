@@ -1,0 +1,54 @@
+# Automatic Let's Encrypt TLS, zero configuration.
+# This is why there is no Application Load Balancer — Caddy does the same job
+# for $0 instead of $16.20/month.
+
+{$APP_DOMAIN} {
+	encode gzip
+
+	# SSE needs buffering off or job progress arrives in one lump at the end.
+	@sse path /api/jobs/*/stream
+	handle @sse {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+			transport http {
+				response_header_timeout 24h
+			}
+		}
+	}
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	# Built React app. try_files sends unknown paths to index.html so client
+	# routing works on refresh.
+	handle {
+		root * /srv/app
+		try_files {path} /index.html
+
+		# Vite fingerprints these filenames, so a year is safe and means a
+		# returning user downloads nothing. index.html must NEVER be cached
+		# or a deploy leaves people on the old bundle until they hard-refresh.
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		@html path / /index.html
+		header @html Cache-Control "no-cache"
+
+		file_server
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 50mb
+			roll_keep 5
+		}
+	}
+}

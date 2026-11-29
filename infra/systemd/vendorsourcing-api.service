@@ -1,0 +1,27 @@
+[Unit]
+Description=Vendor sourcing API
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/vendorsourcing
+EnvironmentFile=/opt/vendorsourcing/.env
+ExecStart=/usr/bin/node dist/api/index.js
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/vendorsourcing
+MemoryMax=768M
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=vs-api
+
+[Install]
+WantedBy=multi-user.target

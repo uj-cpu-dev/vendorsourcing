@@ -1,0 +1,53 @@
+# Postgres on the instance, on its own EBS volume.
+#
+# MUST live at the project root, not in infra/ — Compose resolves .env relative
+# to this file, and every script in infra/scripts calls `docker compose` from
+# the project root.
+#
+# Two guardrails are load-bearing here:
+#   1. The image tag is PINNED. Never `:latest` — a surprise major-version bump
+#      on `docker compose up` refuses to start against an existing data
+#      directory, and it always happens at the worst possible moment.
+#   2. The data directory lives on /mnt/pgdata, a SEPARATE EBS volume. The root
+#      volume is what gets replaced when the instance is rebuilt.
+
+services:
+  db:
+    image: postgres:16.10          # PINNED. Read the note above before changing.
+    container_name: vendorsourcing-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: vendorsourcing
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      # Checksums cannot be enabled after initdb. Turn them on now or never.
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    volumes:
+      # A SUBDIRECTORY of the mount point, never the mount point itself.
+      # Every ext4 filesystem contains lost+found, so mounting the volume root
+      # here makes initdb see a non-empty directory and refuse to initialise:
+      #   initdb: error: directory ... exists but is not empty
+      #   initdb: detail: It contains a lost+found directory
+      - /mnt/pgdata/data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"      # localhost only. Never expose 5432 publicly.
+    shm_size: 256mb
+    command:
+      - postgres
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - effective_cache_size=2GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_connections=60
+      - -c
+      - log_min_duration_statement=2000
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d vendorsourcing"]
+      interval: 10s
+      timeout: 5s
+      retries: 5

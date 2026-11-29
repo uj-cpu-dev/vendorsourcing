@@ -81,9 +81,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
+          # No `cache: npm`. It needs a lockfile at the repo root and fails
+          # the WHOLE job when there is not one — in setup-node, before a
+          # single useful step runs. It saves about twenty seconds. Worth
+          # adding back once the lockfile is committed and settled.
 
-      - run: npm ci
+      - name: Install
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
 
       - name: Roles and database
         # The roles are not in the migrations — they are created once by hand
@@ -144,7 +149,10 @@ jobs:
         run: npm run build
 
       - name: Build the frontend
-        run: cd web && npm ci && npm run build
+        run: |
+          cd web
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build
 
       - name: Test
         run: npm test

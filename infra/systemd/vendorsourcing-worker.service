@@ -1,0 +1,61 @@
+[Unit]
+Description=Vendor sourcing worker (Places + crawler)
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+# `notify`, not `simple`.
+#
+# On 30 Aug the worker went quiet for fifteen minutes and had to be restarted
+# by hand. `Restart=always` was already set — it did not help, because the
+# process had not died. It was alive and not working, which to systemd is
+# indistinguishable from alive and busy.
+#
+# Under `notify` the worker has to keep proving it is working: it pings the
+# watchdog from the same loop that does the work, so a hang stops the pings
+# and systemd kills and restarts it. See src/lib/sdnotify.ts.
+Type=notify
+NotifyAccess=main
+User=ubuntu
+WorkingDirectory=/opt/vendorsourcing
+EnvironmentFile=/opt/vendorsourcing/.env
+ExecStart=/usr/bin/node dist/worker/index.js
+
+# The whole reason for moving off Edge Functions: this process is allowed to
+# run for hours. No 25-second budget, no self-invocation chaining, no cron
+# heartbeat. A national crawl is 3-6 hours here and that is fine.
+TimeoutStopSec=120
+Restart=always
+RestartSec=10
+
+# Five minutes without a ping and systemd restarts us. The worker pings every
+# 30s but only while it has made progress in the last four, so a legitimate
+# hour-long crawl stays healthy and a wedged loop does not.
+#
+# Not shorter than this: a slow Google response or a large crawl batch can
+# legitimately take a couple of minutes, and a watchdog that fires during
+# normal work is worse than none — it turns one stall into a restart loop.
+WatchdogSec=300
+
+# Never give up. The default is to stop trying after 5 restarts in 10s; with
+# RestartSec=10 we cannot hit that, but a future edit might, and a worker that
+# has quietly given up restarting is the exact failure this file is about.
+StartLimitIntervalSec=0
+
+# Crash mid-crawl must be survivable, not just restartable: claimed rows are
+# released by reap_stale_claims() on the next pass.
+KillSignal=SIGTERM
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/vendorsourcing
+MemoryMax=2G
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=vs-worker
+
+[Install]
+WantedBy=multi-user.target

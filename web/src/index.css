@@ -1,0 +1,547 @@
+@import "tailwindcss";
+
+/**
+ * Design system — single source of truth.
+ *
+ * Tailwind v4 reads @theme and generates the utility classes, so redefining a
+ * token here recolours every component that uses it. Every screen already
+ * speaks in `ink-*`, so remapping that ramp to a warm neutral is what turns
+ * the whole app from cold grey to the #FAFAF8 palette without touching a
+ * single component file.
+ */
+@theme {
+  /* =========================================================================
+   * MiniMax design tokens.
+   *
+   * Tailwind v4 reads @theme and generates every utility from it, so a token
+   * changed here recolours the whole app. That is the point: there are no
+   * hex codes anywhere else in the codebase, and there should not be.
+   *
+   * Naming is by ROLE, not by hue. `ink-500` is "secondary text" wherever it
+   * appears; if the grey ever warms up, one line moves. A palette named after
+   * colours ("slate-500") drifts the moment two components disagree about
+   * which grey means "muted".
+   * ========================================================================= */
+
+  /* --- brand: deep refined teal ----------------------------------------- */
+  --color-brand-50:  #f0fdfa;
+  --color-brand-100: #ccfbf1;
+  --color-brand-200: #99f6e4;
+  --color-brand-300: #5eead4;
+  --color-brand-400: #2dd4bf;
+  --color-brand-500: #14b8a6;
+  --color-brand-600: #0F766E;   /* primary */
+  --color-brand-700: #115E59;   /* primary hover */
+  --color-brand-800: #134e4a;
+  --color-brand-900: #042f2e;
+
+  /* --- sidebar: slate, the one dark surface ------------------------------ */
+  --color-slate-700: #334155;
+  --color-slate-800: #1E293B;   /* active nav fill, hover */
+  --color-slate-900: #0F172A;   /* sidebar background */
+  --color-slate-950: #020617;
+
+  /* --- semantic ---------------------------------------------------------- */
+  --color-ok-50:   #ecfdf5;
+  --color-ok-500:  #10B981;   /* success, "Ready", positive trend */
+  --color-ok-700:  #047857;
+
+  --color-warn-50:  #fffbeb;
+  --color-warn-500: #F59E0B;  /* used sparingly — see the doc */
+  --color-warn-700: #b45309;
+
+  --color-bad-50:  #fef2f2;
+  --color-bad-500: #ef4444;
+  --color-bad-700: #b91c1c;
+
+  /* --- neutrals: role-named ---------------------------------------------
+   * ink-50   page background      #F8F9FB
+   * ink-100  hairline fills, tracks
+   * ink-200  borders              #E5E7EB
+   * ink-300  tertiary text        #9CA3AF
+   * ink-500  secondary text       #6B7280
+   * ink-900  primary text         #111827
+   */
+  /* The page behind the frame. Deliberately darker than the old page
+   * background: the frame only reads as a floating object if what surrounds
+   * it is clearly *not* the app. */
+  --color-frame:   #EDEFF3;
+
+  --color-ink-50:  #F8F9FB;
+  --color-ink-100: #F3F4F6;
+  --color-ink-200: #E5E7EB;
+  --color-ink-300: #9CA3AF;
+  --color-ink-400: #9CA3AF;
+  --color-ink-500: #6B7280;
+  --color-ink-600: #6B7280;
+  --color-ink-700: #374151;
+  --color-ink-800: #1F2937;
+  --color-ink-900: #111827;
+
+  /* --- accent: kept, but demoted ----------------------------------------
+   * Coral was a second brand colour. It is now alerts only, which is the
+   * whole reason to have a colour that means "stop".
+   */
+  --color-accent-50:  #fef2f2;
+  --color-accent-200: #fecaca;
+  --color-accent-500: #FF6B6B;
+  --color-accent-600: #e04f4f;
+  --color-accent-700: #b91c1c;
+
+  /* --- type -------------------------------------------------------------- */
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI",
+               Roboto, "Helvetica Neue", Arial, sans-serif;
+
+  /* --- radius: three sizes, no more --------------------------------------
+   * Buttons and inputs 8, cards 16, pills full. A fourth radius is a fourth
+   * thing to remember and nobody can see the difference anyway.
+   */
+  --radius-lg:  8px;
+  --radius-xl:  12px;
+  --radius-2xl: 16px;
+}
+
+
+/* ===========================================================================
+ * TINTS, as variables.
+ *
+ * The four pastel card surfaces. They lived as arbitrary hex in kit.tsx and
+ * were the only colours in the product a theme could not reach — every other
+ * colour utility compiles to `var(--color-*)`, which is the whole reason the
+ * Neon theme below is a stylesheet and not a rewrite.
+ * ========================================================================= */
+:root {
+  --tint-amber-bg: #FDF6E7;  --tint-amber-line: #F5E9CE;  --tint-amber-disc: #F5B944;
+  --tint-rose-bg:  #FDEEE9;  --tint-rose-line:  #F7DDD4;  --tint-rose-disc:  #F0714E;
+  --tint-mint-bg:  #E9F7EF;  --tint-mint-line:  #D2EDDF;  --tint-mint-disc:  #3FBF7F;
+  --tint-sky-bg:   #EDF3FD;  --tint-sky-line:   #D9E5F8;  --tint-sky-disc:   #4C8DF6;
+
+  /* The ambient wash behind the frame. `none` in the default theme — the
+   * light UI wants a flat surround so the frame reads as an object on a desk. */
+  --ambient: none;
+}
+
+/* The tint classes themselves. Plain CSS, so no scanner has to find them. */
+.tint-mint { background-color: var(--tint-mint-bg); border-color: var(--tint-mint-line); }
+.tint-amber{ background-color: var(--tint-amber-bg);border-color: var(--tint-amber-line); }
+.tint-rose { background-color: var(--tint-rose-bg); border-color: var(--tint-rose-line); }
+.tint-sky  { background-color: var(--tint-sky-bg);  border-color: var(--tint-sky-line); }
+
+.tint-mint-disc { background-color: var(--tint-mint-disc); }
+.tint-amber-disc{ background-color: var(--tint-amber-disc); }
+.tint-rose-disc { background-color: var(--tint-rose-disc); }
+.tint-sky-disc  { background-color: var(--tint-sky-disc); }
+
+/* ===========================================================================
+ * THEME: neon
+ *
+ * A dark, acid-lime skin, opt-in from Settings. It is a STYLESHEET, not a
+ * fork — which is only possible because Tailwind v4 compiles every colour
+ * utility to a variable reference:
+ *
+ *     .bg-white     { background-color: var(--color-white) }
+ *     .bg-emerald-50{ background-color: var(--color-emerald-50) }
+ *
+ * So redefining the variables under `[data-theme="neon"]` re-skins all 105
+ * `bg-white`/`text-white` sites and all 131 raw-palette sites across 22 files
+ * with no component edits at all. That is what turned a week of token payback
+ * into an afternoon for the preview.
+ *
+ * WHAT IS DELIBERATELY NOT HERE: the reference's horizontal pill nav and
+ * icon-only left rail. Those are AppShell surgery shared by all five tabs,
+ * and this preview exists to buy the decision before spending that. The
+ * colour language transfers; the layout is phase 3.
+ * ========================================================================= */
+[data-theme="neon"] {
+  /* --- the surround --------------------------------------------------------
+   * The reference's purple-to-ember wash. Two radial gradients rather than a
+   * linear one, because the light in that shot comes from two corners and a
+   * single linear ramp reads as a backdrop instead of as a room. */
+  --ambient:
+    radial-gradient(90rem 60rem at 18% -10%, #4C1D95 0%, transparent 55%),
+    radial-gradient(70rem 50rem at 105% 85%, #7C2D12 0%, transparent 50%);
+
+  /* --- brand: acid lime ---------------------------------------------------
+   * The accent does double duty as a FILL behind black text (the active nav
+   * pill, the hero card), so the mid stops are bright rather than dark. A
+   * teal-shaped ramp inverted here would have produced lime text on lime. */
+  --color-brand-50:  #1A2200;
+  --color-brand-100: #263300;
+  --color-brand-200: #3D5200;
+  --color-brand-300: #6B8F00;
+  --color-brand-400: #A5D400;
+  --color-brand-500: #C6F000;
+  --color-brand-600: #D4F500;   /* primary — the lime */
+  --color-brand-700: #E2FF3D;   /* hover: brighter, not darker. On a dark
+                                 * surface "more prominent" means more light. */
+  --color-brand-800: #EDFF7A;
+  --color-brand-900: #F6FFC2;
+
+  /* --- neutrals: the ramp inverted ----------------------------------------
+   * ink-50 was the page background and ink-900 the primary text; both keep
+   * their ROLE and swap their lightness. Every component already speaks in
+   * these, so this single block is what re-skins the type across the app. */
+  --color-ink-50:  #16161A;   /* subtle fills, was near-white */
+  --color-ink-100: #1E1E24;   /* hairline fills, tracks */
+  --color-ink-200: #2C2C34;   /* borders */
+  --color-ink-300: #6E6E7A;   /* tertiary text */
+  --color-ink-400: #8A8A96;
+  --color-ink-500: #A6A6B2;   /* secondary text */
+  --color-ink-600: #BDBDC8;
+  --color-ink-700: #D6D6DE;
+  --color-ink-800: #E9E9EE;
+  --color-ink-900: #F5F5F7;   /* primary text */
+
+  /* `white` is a surface in this codebase, not a colour. 60 `bg-white` sites
+   * become the card surface; the 41 `text-white` sites are text on a
+   * saturated fill, which stays light — so this is set to the card surface
+   * and the fills that need真 white say so explicitly below. */
+  --color-white: #101014;
+  --color-frame: #08080B;
+
+  /* --- semantic tones, re-derived -----------------------------------------
+   * `tone` carries MEANING, so these cannot just be inverted lightness. The
+   * -50 surfaces were near-white and would have been invisible; they become
+   * dark tints of the same hue, and the text stops brighten to stay legible
+   * on them. This is the part of a dark theme that is design work rather
+   * than arithmetic. */
+  --color-ok-50:   #06251A;
+  --color-ok-500:  #34D399;
+  --color-ok-700:  #6EE7B7;
+
+  --color-warn-50:  #2A1C02;
+  --color-warn-500: #FBBF24;
+  --color-warn-700: #FCD34D;
+
+  --color-bad-50:  #2A0B0B;
+  --color-bad-500: #F87171;
+  --color-bad-700: #FCA5A5;
+
+  --color-accent-50:  #2A0B0B;
+  --color-accent-200: #7F1D1D;
+  --color-accent-500: #FF6B6B;
+  --color-accent-600: #FF8787;
+  --color-accent-700: #FCA5A5;
+
+  /* --- the raw palette the tone system leaks into -------------------------
+   * 131 sites use `emerald`/`amber`/`red`/`blue`/`violet` directly — partly my
+   * tone system escaping, partly the legitimately hue-keyed trade and
+   * pipeline-stage tables. Overriding the palette variables fixes both at
+   * once. Surfaces (-50, -100) go dark; the mid and text stops brighten. */
+  --color-emerald-50: #06251A; --color-emerald-100: #073527;
+  --color-emerald-200: #10603F; --color-emerald-500: #34D399;
+  --color-emerald-600: #4ADE9B; --color-emerald-700: #6EE7B7;
+  --color-emerald-900: #A7F3D0;
+
+  --color-amber-50: #2A1C02;  --color-amber-100: #3A2705;
+  --color-amber-200: #6B4A08; --color-amber-400: #FBBF24;
+  --color-amber-500: #FBBF24; --color-amber-700: #FCD34D;
+  --color-amber-800: #FDE68A; --color-amber-900: #FEF3C7;
+
+  --color-red-50: #2A0B0B;  --color-red-100: #3B1010;
+  --color-red-200: #7F1D1D; --color-red-500: #F87171;
+  --color-red-600: #FCA5A5; --color-red-700: #FCA5A5;
+  --color-red-800: #FECACA; --color-red-900: #FEE2E2;
+
+  --color-blue-50: #0B1B33;   --color-blue-200: #1E3A6B;
+  --color-blue-500: #60A5FA;  --color-blue-700: #93C5FD;
+
+  --color-violet-50: #1B1233;  --color-violet-200: #3B2A6B;
+  --color-violet-500: #A78BFA; --color-violet-700: #C4B5FD;
+
+  --color-teal-50: #062A2A;  --color-teal-200: #115E59;
+  --color-teal-700: #5EEAD4;
+
+  --color-orange-50: #2A1405;  --color-orange-200: #7C2D12;
+  --color-orange-700: #FDBA74;
+
+  /* --- tints, as glass ---------------------------------------------------
+   * The pastel washes have no dark equivalent that stays pastel, so they
+   * become translucent panels over the ambient gradient instead. Same four
+   * hues, same house order, and the saturated discs are unchanged — they are
+   * already bright enough to sit on black. */
+  --tint-amber-bg: rgba(245,185,68,0.10);  --tint-amber-line: rgba(245,185,68,0.28);
+  --tint-rose-bg:  rgba(240,113,78,0.10);  --tint-rose-line:  rgba(240,113,78,0.28);
+  --tint-mint-bg:  rgba(63,191,127,0.10);  --tint-mint-line:  rgba(63,191,127,0.28);
+  --tint-sky-bg:   rgba(76,141,246,0.10);  --tint-sky-line:   rgba(76,141,246,0.28);
+}
+
+/* The card, in Neon: a translucent pane with a light hairline, so the ambient
+ * wash behind the frame shows through. `backdrop-filter` is what makes it
+ * read as glass rather than as a grey box — and it is why the gradient has to
+ * live behind the frame rather than on it. */
+[data-theme="neon"] .card {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.09);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 1px 0 rgba(255,255,255,0.04) inset,
+              0 18px 40px -24px rgba(0,0,0,0.9);
+}
+[data-theme="neon"] .card-interactive:hover {
+  border-color: var(--color-brand-500);
+  box-shadow: 0 0 0 1px rgba(212,245,0,0.25),
+              0 18px 40px -20px rgba(212,245,0,0.20);
+}
+
+/* The signature move from the reference: one card inverted to a solid lime
+ * panel with black content. Applied to a single card per screen — a second
+ * one spends the emphasis. */
+[data-theme="neon"] .hero-lime {
+  background: var(--color-brand-600);
+  border-color: var(--color-brand-600);
+  backdrop-filter: none;
+  color: #0A0A0A;
+}
+[data-theme="neon"] .hero-lime .card-ink   { color: #0A0A0A; }
+[data-theme="neon"] .hero-lime .card-muted { color: rgba(10,10,10,0.68); }
+/* Inside the lime panel the chart has to invert too: its gridlines and axis
+ * labels are `stroke-ink-200`/`fill-ink-300`, which are near-black in this
+ * theme and would vanish on lime. */
+/* --- the chart, inside the lime panel -------------------------------------
+ *
+ * The first version of this card was flat and the exec was right about it.
+ * Every mark in the chart is themed by variable, and on lime those variables
+ * resolve to near-lime or near-white: the series line was lime on lime, the
+ * area gradient faded lime into lime, the legend dots vanished, and the axis
+ * labels went pale. A lime rectangle with one black squiggle.
+ *
+ * The fix is to treat the panel as its own small colour scheme — INK ON LIME,
+ * with the weights of a printed chart rather than a screen one. Ink at three
+ * opacities does the work that three greys do on white.
+ */
+
+/* The area fill. `stop-color` is a real CSS property, so the gradient stops
+ * can be re-pointed without the chart knowing — they keep their own opacity
+ * ramp, which is what turns a flat wash into depth. */
+[data-theme="neon"] .hero-lime svg stop { stop-color: #0A0A0A; }
+
+/* Gridlines and axis labels. */
+[data-theme="neon"] .hero-lime svg .stroke-ink-200 { stroke: rgba(10,10,10,0.16); }
+[data-theme="neon"] .hero-lime svg .fill-ink-300,
+[data-theme="neon"] .hero-lime svg .fill-ink-400  { fill: rgba(10,10,10,0.50); }
+[data-theme="neon"] .hero-lime svg .fill-ink-900  { fill: #0A0A0A; }
+
+/* The two series. Solid ink for what matters, and the dashed comparison line
+ * at 38% — enough to read as a second series, not enough to compete. Heavier
+ * than on white, because ink on a saturated fill loses apparent weight. */
+[data-theme="neon"] .hero-lime svg .stroke-brand-600 {
+  stroke: #0A0A0A;
+  stroke-width: 3;
+}
+[data-theme="neon"] .hero-lime svg .stroke-ink-300 { stroke: rgba(10,10,10,0.38); }
+[data-theme="neon"] .hero-lime svg .stroke-ink-800 { stroke: rgba(10,10,10,0.55); }
+
+/* The hover marker stays white — the one place white belongs on this panel,
+ * because it has to read against both the ink line and the lime. */
+[data-theme="neon"] .hero-lime svg .fill-white { fill: #FFFFFF; }
+
+/* Legend keys and any small print in the card body. */
+[data-theme="neon"] .hero-lime .text-ink-600 { color: rgba(10,10,10,0.72); }
+[data-theme="neon"] .hero-lime .text-ink-500 { color: rgba(10,10,10,0.58); }
+[data-theme="neon"] .hero-lime .text-ink-900 { color: #0A0A0A; }
+[data-theme="neon"] .hero-lime .bg-brand-600 { background-color: #0A0A0A; }
+[data-theme="neon"] .hero-lime .bg-ink-300   { background-color: rgba(10,10,10,0.42); }
+
+/* The range picker becomes a dark pill group, which is how the reference
+ * handles the same control. A radio ring in ink on lime reads as a smudge at
+ * 16px; a filled pill reads from across a room, which is the actual
+ * requirement for something shown on a projector. */
+[data-theme="neon"] .hero-lime .range-opt {
+  border-radius: 999px;
+  padding: 0.25rem 0.7rem;
+  background: rgba(10,10,10,0.08);
+  /* 0.62 measured 4.46:1 against the 8% pill fill — four hundredths short of
+   * AA, which is the kind of miss that only a calculator finds. */
+  color: rgba(10,10,10,0.66);
+}
+[data-theme="neon"] .hero-lime .range-opt.range-on {
+  background: #0A0A0A;
+  color: #F5F500;
+}
+[data-theme="neon"] .hero-lime .range-opt.range-on .text-ink-900 { color: #F5F500; }
+/* The radio dot is redundant once the pill carries the state, and two
+ * indicators for one thing is how a control starts looking busy. */
+[data-theme="neon"] .hero-lime .range-opt > span[aria-hidden] { display: none; }
+
+/* The tooltip inverts back to near-white with dark text — deliberately, since
+ * that is what the reference does and it is the only element that has to
+ * float clear of BOTH the ink and the lime. */
+
+/* --- shell details the variables alone do not get right -------------------
+ *
+ * Three places where an inverted ramp is *technically* correct and *visually*
+ * wrong, so they are named rather than derived.
+ */
+
+/* The active nav pill. `bg-ink-900 text-white` inverts to a near-white pill
+ * with near-black text — legible, but the reference's pill is the accent, and
+ * the accent is what tells you where you are. */
+[data-theme="neon"] nav [aria-current="page"] {
+  background: var(--color-brand-600);
+  color: #0A0A0A;
+}
+[data-theme="neon"] nav [aria-current="page"] .nums {
+  background: rgba(10,10,10,0.14);
+  color: #0A0A0A;
+}
+
+/* The sidebar and header sit on the frame, not on a card, so they need the
+ * glass treatment explicitly — `bg-white` gives them the card colour, which
+ * would make the rail a floating slab instead of part of the frame. */
+[data-theme="neon"] aside {
+  background: rgba(255,255,255,0.03);
+  border-color: rgba(255,255,255,0.08);
+}
+
+/* The frame itself: translucent, so the ambient wash reads through the whole
+ * app rather than only around its edge. */
+[data-theme="neon"] .app-frame {
+  background: rgba(10,10,14,0.72) !important;
+  backdrop-filter: blur(24px);
+}
+
+/* The mobile nav scrim. `bg-ink-900/40` inverts to a near-white veil over a
+ * dark app — technically the same token, visually a flashbang. */
+[data-theme="neon"] .nav-scrim { background: rgba(0,0,0,0.6); }
+
+/* Inputs. A dark theme with white form fields is the single most common tell
+ * that only the paint was changed. */
+[data-theme="neon"] input:not([type="checkbox"]):not([type="radio"]),
+[data-theme="neon"] select,
+[data-theme="neon"] textarea {
+  background: rgba(255,255,255,0.05);
+  color: var(--color-ink-900);
+}
+[data-theme="neon"] ::placeholder { color: var(--color-ink-400); }
+
+/* In the default theme these classes are inert, so a component can carry them
+ * unconditionally and the light UI is untouched. */
+.card-ink   { color: inherit; }
+.card-muted { color: inherit; }
+
+/* ---------------------------------------------------------------------------
+ * Primitives that Tailwind cannot express as a single utility.
+ * ------------------------------------------------------------------------- */
+
+/* ---------------------------------------------------------------------------
+ * One scroll region, and only one.
+ *
+ * The shell sizes itself to the viewport and scrolls its main column. That
+ * only holds if the DOCUMENT cannot also scroll, and by default it can: the
+ * root element is `h-screen`, which is `100vh`, and `100vh` is not the same
+ * number as the space actually visible once a browser has chrome of its own.
+ * The few pixels of difference are enough for the body to acquire its own
+ * scrollbar — so the frame slides under the toolbar while the content scrolls
+ * inside it, which is the two-scrollbar behaviour we are removing.
+ *
+ * Pinning html/body/#root to the real height and forbidding overflow there
+ * settles it structurally rather than by choosing a cleverer viewport unit.
+ * `overscroll-behavior: none` stops the rubber-band bounce on trackpads,
+ * which reads as a second scroll even when nothing has moved.
+ * ------------------------------------------------------------------------- */
+html, body, #root { height: 100%; }
+
+/* The ambient wash sits on the element BEHIND the frame, so a glass card can
+ * blur it. `--ambient` is `none` in the default theme, which costs nothing. */
+body { background-image: var(--ambient); background-attachment: fixed; }
+
+/* `overflow` on BOTH, and html is the one that matters.
+ *
+ * The viewport's scrollbars come from the ROOT element. Setting
+ * `overflow: hidden` on `body` alone leaves `html` at `visible`, so the
+ * document could still scroll — which is what made the whole frame slide up
+ * under the toolbar when a card changed height (toggling HIGH-only grew the
+ * card by an amber panel, the document scrolled, and it read as "the
+ * dashboard jumped to the top"). Clipping at the root is what actually
+ * confines scrolling to the shell's <main>. */
+html, body { overflow: hidden; overscroll-behavior: none; }
+
+/* ---------------------------------------------------------------------------
+ * Scrollbars inside cards.
+ *
+ * A card that owns its overflow gets a scrollbar, and the default one is a
+ * heavy grey slab that makes a neat panel look like a 1998 textarea. Thin,
+ * transparent track, thumb only on hover of the region.
+ *
+ * Firefox gets `scrollbar-width`; WebKit gets the pseudo-elements. Both are
+ * progressive: a browser that supports neither shows its own, which is fine.
+ * ------------------------------------------------------------------------- */
+.thin-scroll { scrollbar-width: thin; scrollbar-color: var(--color-ink-200) transparent; }
+.thin-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+.thin-scroll::-webkit-scrollbar-track { background: transparent; }
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: var(--color-ink-200);
+  border-radius: 999px;
+}
+.thin-scroll:hover::-webkit-scrollbar-thumb { background: var(--color-ink-300); }
+
+/* Tabular numerals. Every figure in this app sits in a column or changes in
+   place; proportional digits make both jitter. */
+.nums { font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }
+
+/* The card elevation. A whisper, not a drop shadow — two stacked shadows at
+   very low alpha read as "lifted off the page" where one darker shadow reads
+   as "floating above it", which on a dense dashboard is noise. */
+.card {
+  background: #fff;
+  border: 1px solid var(--color-ink-200);
+  border-radius: var(--radius-2xl);
+  box-shadow: 0 1px 3px rgba(17, 24, 39, 0.04),
+              0 1px 2px rgba(17, 24, 39, 0.02);
+  transition: box-shadow 150ms cubic-bezier(0.4, 0, 0.2, 1),
+              transform 150ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+.card-interactive {
+  transition: box-shadow 150ms cubic-bezier(0.4, 0, 0.2, 1),
+              transform 150ms cubic-bezier(0.4, 0, 0.2, 1),
+              border-color 150ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* Hover picks up the brand, not just a lift.
+ *
+ * A 1px rise and a slightly darker shadow is a real affordance and almost
+ * invisible on a white card against a white frame — several cards had to be
+ * hovered before anyone noticed anything happened. The teal border and the
+ * faint teal cast in the shadow say "this one, and it is ours". */
+.card-interactive:hover {
+  transform: translateY(-2px);
+  border-color: var(--color-brand-200);
+  box-shadow: 0 4px 12px rgba(15, 118, 110, 0.10),
+              0 2px 4px rgba(15, 118, 110, 0.06);
+}
+
+/* One easing for the entire product. Different curves on different components
+   is the thing that makes an interface feel assembled rather than designed. */
+* { --ease: cubic-bezier(0.4, 0, 0.2, 1); }
+
+/* ---------------------------------------------------------------------------
+ * Batch 1 motion.
+ *
+ * Every one of these is applied through Tailwind's `motion-safe:` prefix at
+ * the call site, so `prefers-reduced-motion: reduce` disables them wholesale.
+ * Animation here is feedback — "that click registered" — never decoration, so
+ * losing it costs nothing but a little delight.
+ * ------------------------------------------------------------------------- */
+
+@keyframes fadeIn   { from { opacity: 0 } to { opacity: 1 } }
+@keyframes fadeOut  { 0%, 60% { opacity: 1 } 100% { opacity: 0 } }
+@keyframes popIn    { from { transform: scale(.8); opacity: 0 }
+                      to   { transform: scale(1);  opacity: 1 } }
+@keyframes slideDown{ from { transform: translateY(-6px); opacity: 0 }
+                      to   { transform: translateY(0);    opacity: 1 } }
+
+/* The status-change confirmation: a brief ring that swells and fades. Loud
+   enough to notice out of the corner of your eye, over before it annoys. */
+@keyframes pulseGlow {
+  0%   { box-shadow: 0 0 0 0 rgba(13, 115, 119, .45) }
+  70%  { box-shadow: 0 0 0 8px rgba(13, 115, 119, 0) }
+  100% { box-shadow: 0 0 0 0 rgba(13, 115, 119, 0) }
+}
+
+/* The drawer's entrance. Right-to-left, so it reads as "this came from the
+   edge and will go back there" rather than as a modal that appeared. */
+@keyframes slideInRight {
+  from { transform: translateX(100%) }
+  to   { transform: translateX(0) }
+}
+
