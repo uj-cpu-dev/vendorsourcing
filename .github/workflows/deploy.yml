@@ -113,20 +113,24 @@ jobs:
             -c 'create extension if not exists pgcrypto'
 
       - name: Apply migrations
-        # Prefers whatever the repo already uses. The fallback is a plain
-        # ordered psql loop, which is what deploy.sh does in substance.
+        # Deliberately NOT infra/scripts/migrate.sh.
+        #
+        # That script is written for the box, where docker compose supplies
+        # POSTGRES_USER and the rest; under `set -u` it stops on the first
+        # one CI cannot give it. The database here is a throwaway container
+        # with no compose environment.
+        #
+        # On an empty database, applying every file in order is what that
+        # script amounts to anyway — version bookkeeping only matters when
+        # some have already run, and here none have.
         run: |
-          if [ -x infra/scripts/migrate.sh ]; then
-            echo "using infra/scripts/migrate.sh"
-            ./infra/scripts/migrate.sh
-          else
-            echo "applying db/migrations/*.sql in order"
-            for f in db/migrations/*.sql; do
-              printf '  %s\n' "$(basename "$f")"
-              PGPASSWORD=testpw psql -v ON_ERROR_STOP=1 \
-                -U vendorsourcing -h localhost -d vendorsourcing -q -f "$f"
-            done
-          fi
+          echo "applying db/migrations/*.sql in order"
+          for f in db/migrations/*.sql; do
+            printf '  %s\n' "$(basename "$f")"
+            PGPASSWORD=testpw psql -v ON_ERROR_STOP=1 \
+              -U vendorsourcing -h localhost -d vendorsourcing -q -f "$f"
+          done
+          echo "applied $(ls db/migrations/*.sql | wc -l) migrations"
 
       - name: Environment file
         # env.ts validates on import, so the suite needs a .env even though
