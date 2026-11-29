@@ -16,6 +16,28 @@ polls AWS, so AWS never has to connect inward.
     python infra/ci/deploy.py --start         start them again
 
 Everything configurable lives in infra/ci/config.json, committed with the code.
+
+IT CAN SET SSM UP ITSELF
+
+An instance only appears in SSM once it carries an IAM role allowing the
+agent to register. If it does not, this creates that role, attaches
+AmazonSSMManagedInstanceCore — the AWS-managed policy for exactly this and
+nothing else — associates it with the instance, and waits for the agent.
+It runs only when the instance is genuinely absent from SSM, so after the
+first time it never runs again.
+
+For that, the CI user needs:
+
+    iam:CreateRole  iam:AttachRolePolicy  iam:PassRole
+    iam:CreateInstanceProfile  iam:AddRoleToInstanceProfile
+    ec2:DescribeIamInstanceProfileAssociations
+    ec2:AssociateIamInstanceProfile
+
+Worth being clear about what that means: anyone who can push to this
+repository can then make the pipeline create an IAM role with a policy of
+their choosing. Once the box is registered those permissions can be taken
+away again — without them this code reports the problem instead of fixing
+it, which is all it did before.
 """
 
 from __future__ import annotations
@@ -38,6 +60,8 @@ APP_DIR = CFG["app_dir"]
 APP_USER = CFG.get("app_user", "ubuntu")
 BRANCH = CFG.get("branch", "main")
 SERVICES = CFG.get("services", [])
+SSM_ROLE = CFG.get("ssm_role_name", "VendorsourcingSSM")
+SSM_POLICY = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 
 # Where the box records what it is running. Rollback needs a previous commit
 # to go back to, and "the one before HEAD in the log" is not that — it is
@@ -74,27 +98,139 @@ def require_instance() -> dict:
     return inst
 
 
+def ssm_status(instance_id: str) -> dict | None:
+    """What SSM knows about this instance, or nothing."""
+    ssm = boto3.client("ssm", region_name=REGION)
+    info = ssm.describe_instance_information(Filters=[
+        {"Key": "InstanceIds", "Values": [instance_id]}])["InstanceInformationList"]
+    return info[0] if info else None
+
+
+def ensure_ssm_role(instance_id: str) -> bool:
+    """Give the instance an IAM role that lets its agent register.
+
+    Idempotent throughout: every step treats "already exists" as success, so
+    a run that failed halfway is finished by the next one rather than
+    leaving something half-made behind.
+    """
+    iam = boto3.client("iam")
+    ec2 = boto3.client("ec2", region_name=REGION)
+
+    trust = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"Service": "ec2.amazonaws.com"},
+            "Action": "sts:AssumeRole",
+        }],
+    })
+
+    def step(label: str, fn) -> None:
+        try:
+            fn()
+            print(f"    {label}")
+        except ClientError as e:
+            code = e.response["Error"]["Code"]
+            if code in ("EntityAlreadyExists", "LimitExceeded"):
+                print(f"    {label} — already there")
+            elif code in ("AccessDenied", "AccessDeniedException",
+                          "UnauthorizedOperation"):
+                raise SystemExit(
+                    f"\n  Not allowed to {label}.\n\n"
+                    "  To let the pipeline set SSM up itself, the CI user needs:\n"
+                    "    iam:CreateRole iam:AttachRolePolicy iam:PassRole\n"
+                    "    iam:CreateInstanceProfile iam:AddRoleToInstanceProfile\n"
+                    "    ec2:DescribeIamInstanceProfileAssociations\n"
+                    "    ec2:AssociateIamInstanceProfile\n\n"
+                    "  Or do it once by hand: EC2 -> the instance -> Actions ->\n"
+                    "  Security -> Modify IAM role.\n\n"
+                    f"  ({code}: {e.response['Error'].get('Message','')})")
+            else:
+                raise
+
+    print(f"  {instance_id} is not in SSM — setting it up")
+    step("create the role",
+         lambda: iam.create_role(
+             RoleName=SSM_ROLE,
+             AssumeRolePolicyDocument=trust,
+             Description="Lets the vendorsourcing box register with SSM"))
+    step("attach AmazonSSMManagedInstanceCore",
+         lambda: iam.attach_role_policy(RoleName=SSM_ROLE, PolicyArn=SSM_POLICY))
+    step("create the instance profile",
+         lambda: iam.create_instance_profile(InstanceProfileName=SSM_ROLE))
+    step("put the role in the profile",
+         lambda: iam.add_role_to_instance_profile(
+             InstanceProfileName=SSM_ROLE, RoleName=SSM_ROLE))
+
+    # IAM is eventually consistent. Associating straight away fails with a
+    # profile-not-found that only means the account has not caught up yet.
+    time.sleep(10)
+
+    existing = ec2.describe_iam_instance_profile_associations(Filters=[
+        {"Name": "instance-id", "Values": [instance_id]},
+        {"Name": "state", "Values": ["associating", "associated"]},
+    ])["IamInstanceProfileAssociations"]
+
+    if existing:
+        arn = existing[0]["IamInstanceProfile"]["Arn"]
+        print(f"    it already has a profile: {arn}")
+        if not arn.endswith(f"/{SSM_ROLE}"):
+            # Replacing someone else's profile could break whatever put it
+            # there. Adding the policy to that role is the safe fix.
+            print("    leaving it alone — something else may rely on it.")
+            print(f"    Attach {SSM_POLICY}")
+            print("    to THAT role instead of replacing the profile.")
+    else:
+        try:
+            ec2.associate_iam_instance_profile(
+                InstanceId=instance_id,
+                IamInstanceProfile={"Name": SSM_ROLE})
+            print("    associated it with the instance")
+        except ClientError as e:
+            print("    could not associate it: "
+                  f"{e.response['Error'].get('Message','')}")
+            return False
+
+    # The agent retries registration on its own, but not instantly.
+    print("  waiting for the agent to register (up to 5 minutes)")
+    for i in range(30):
+        time.sleep(10)
+        if (info := ssm_status(instance_id)) and info.get("PingStatus") == "Online":
+            print(f"    online after {(i + 1) * 10}s")
+            return True
+        if i % 3 == 2:
+            print(f"    {(i + 1) * 10}s…")
+    return False
+
+
 def check_ssm(instance_id: str) -> None:
-    """Fail early and clearly if the agent is not talking to AWS.
+    """Fail early and clearly if the agent is not talking to AWS — or fix it.
 
     Without this the first SendCommand fails with InvalidInstanceId, which
     reads like a wrong instance id rather than what it actually means: the
     agent is not running, or the instance has no role letting it register.
     """
-    ssm = boto3.client("ssm", region_name=REGION)
-    info = ssm.describe_instance_information(Filters=[
-        {"Key": "InstanceIds", "Values": [instance_id]}])["InstanceInformationList"]
+    info = ssm_status(instance_id)
+
+    if not info:
+        if ensure_ssm_role(instance_id):
+            info = ssm_status(instance_id)
+
     if not info:
         sys.exit(
-            f"{instance_id} is running but does not appear in SSM.\n\n"
-            "  Usually one of:\n"
-            "    - no IAM instance profile with AmazonSSMManagedInstanceCore\n"
-            "    - the ssm-agent is not running on the box\n"
-            "    - no route out to the SSM endpoints\n\n"
-            "  infra/scripts/bootstrap-box.sh checks all three.")
-    i = info[0]
-    print(f"  ssm agent {i.get('AgentVersion','?')}  "
-          f"ping {i.get('PingStatus','?')}  platform {i.get('PlatformName','?')}")
+            f"\n{instance_id} still does not appear in SSM.\n\n"
+            "  The role is in place, so what is usually left is:\n"
+            "    - the ssm-agent is not installed or not running\n"
+            "    - no route out to the SSM endpoints (a private subnet with\n"
+            "      no NAT, or egress rules blocking ssm.*.amazonaws.com)\n\n"
+            "  From your laptop:\n"
+            "    ssh -i ~/.ssh/vendorsourcing.pem ubuntu@app.minimaxproperties.com \\\n"
+            "      'sudo snap install amazon-ssm-agent --classic; \\\n"
+            "       sudo snap start amazon-ssm-agent'")
+
+    print(f"  ssm agent {info.get('AgentVersion','?')}  "
+          f"ping {info.get('PingStatus','?')}  "
+          f"platform {info.get('PlatformName','?')}")
 
 
 # ──────────────────────────────────────────────────────────────────────

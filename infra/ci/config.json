@@ -1,18 +1,17 @@
 {
   "_comment": "Committed with the code on purpose. No repository variables to set, nothing to remember in a web form. Only the two AWS secrets live in GitHub.",
-
   "region": "us-east-1",
   "instance_name": "vendorsourcing",
-
   "app_dir": "/opt/vendorsourcing",
   "app_user": "ubuntu",
   "branch": "main",
-
-  "services": ["vendorsourcing-api", "vendorsourcing-worker"],
-
+  "services": [
+    "vendorsourcing-api",
+    "vendorsourcing-worker"
+  ],
+  "ssm_role_name": "VendorsourcingSSM",
   "_comment_skip_tests": "The suite runs in Actions where there is 16GB. On the box each test process peaks near 745MB against 1.8GB total, which is what SIGKILLed four of them on 28 Nov. Setting this false puts them back on the box.",
   "skip_tests_on_box": true,
-
   "_comment_health": "Checked from the box itself over loopback. AWS does not hairpin, so the public address times out from there. Port is read from .env if it sets one.",
   "health_path": "/api/health",
   "health_port_fallback": 3000
