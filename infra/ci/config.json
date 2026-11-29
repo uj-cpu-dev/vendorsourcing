@@ -9,10 +9,11 @@
     "vendorsourcing-api",
     "vendorsourcing-worker"
   ],
-  "ssm_role_name": "VendorsourcingSSM",
   "_comment_skip_tests": "The suite runs in Actions where there is 16GB. On the box each test process peaks near 745MB against 1.8GB total, which is what SIGKILLed four of them on 28 Nov. Setting this false puts them back on the box.",
   "skip_tests_on_box": true,
   "_comment_health": "Checked from the box itself over loopback. AWS does not hairpin, so the public address times out from there. Port is read from .env if it sets one.",
   "health_path": "/api/health",
-  "health_port_fallback": 3000
+  "health_port_fallback": 3000,
+  "ssm_role_name": "VendorsourcingSSM",
+  "health_url": "https://app.minimaxproperties.com/api/health"
 }

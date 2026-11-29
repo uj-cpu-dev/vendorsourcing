@@ -48,6 +48,8 @@ import os
 import pathlib
 import sys
 import time
+import urllib.error
+import urllib.request
 
 import boto3
 from botocore.exceptions import ClientError
@@ -173,13 +175,39 @@ def ensure_ssm_role(instance_id: str) -> bool:
 
     if existing:
         arn = existing[0]["IamInstanceProfile"]["Arn"]
-        print(f"    it already has a profile: {arn}")
+        name = arn.rsplit("/", 1)[-1]
+        print(f"    it already has a profile: {name}")
+
         if not arn.endswith(f"/{SSM_ROLE}"):
-            # Replacing someone else's profile could break whatever put it
-            # there. Adding the policy to that role is the safe fix.
-            print("    leaving it alone — something else may rely on it.")
-            print(f"    Attach {SSM_POLICY}")
-            print("    to THAT role instead of replacing the profile.")
+            # Do NOT replace it — something else may rely on that profile,
+            # and swapping it could break whatever set the box up.
+            #
+            # But attaching one more managed policy to the role inside it is
+            # purely additive: it grants the agent permission to register and
+            # takes nothing away. An earlier version stopped here and told
+            # the operator to do this by hand, then waited five minutes for
+            # an agent that was never going to get credentials. Stopping was
+            # the right caution about the profile and the wrong conclusion
+            # about the policy.
+            try:
+                roles = iam.get_instance_profile(
+                    InstanceProfileName=name)["InstanceProfile"]["Roles"]
+            except ClientError as e:
+                print("    could not read it: "
+                      f"{e.response['Error'].get('Message','')}")
+                print(f"    Attach {SSM_POLICY} to its role by hand.")
+                return False
+
+            if not roles:
+                print("    that profile holds no role, so nothing can be")
+                print("    granted through it. Attach a role to it, or")
+                print(f"    associate {SSM_ROLE} instead.")
+                return False
+
+            for r in roles:
+                step(f"attach the policy to {r['RoleName']}",
+                     lambda rn=r["RoleName"]: iam.attach_role_policy(
+                         RoleName=rn, PolicyArn=SSM_POLICY))
     else:
         try:
             ec2.associate_iam_instance_profile(
@@ -391,6 +419,20 @@ def cmd_deploy(inst: dict, sha: str) -> None:
 
     health(inst)
 
+    # The gate. Everything above can succeed while the site is down — a bad
+    # migration, a service that starts and exits, a config the new build
+    # rejects. A deploy that cannot be reached afterwards is a failed deploy,
+    # and the pipeline should say so rather than going green.
+    print("\n\033[1m── is it actually up?\033[0m")
+    if not public_health():
+        sys.exit(
+            "\nThe deploy finished but the site is not responding.\n\n"
+            "  The new commit IS live on the box — this did not undo it.\n"
+            "  To go back to what was running before:\n"
+            "    Actions -> deploy -> Run workflow -> action: rollback\n\n"
+            "  To see why first:\n"
+            "    Actions -> deploy -> Run workflow -> service_logs: api")
+
 
 def cmd_rollback(inst: dict) -> None:
     skip = "1" if CFG.get("skip_tests_on_box", True) else "0"
@@ -420,7 +462,13 @@ def cmd_rollback(inst: dict) -> None:
 
         as_app(f"cd {APP_DIR}", f"SKIP_TESTS={skip} ./infra/scripts/deploy.sh"),
     ], "rollback", timeout=2400)
+
     health(inst)
+    print("\n\033[1m── is it actually up?\033[0m")
+    if not public_health():
+        sys.exit("\nRolled back, but the site is still not responding. "
+                 "Check the logs:\n"
+                 "    Actions -> deploy -> Run workflow -> service_logs: api")
 
 
 def cmd_logs(inst: dict, which: str) -> None:
@@ -440,6 +488,55 @@ def cmd_power(inst: dict, on: bool) -> None:
         *[f"printf '  %-28s %s\\n' {s} \"$(systemctl is-active {s})\""
           for s in SERVICES],
     ], verb, check=False)
+
+
+def public_health(wait: int = 180) -> bool:
+    """Is the site actually up, checked from here?
+
+    This matters more than the loopback probe below. The runner sits outside
+    AWS, so it reaches the site the way a person does — through DNS, the
+    proxy, the certificate, all of it. The box cannot do that: AWS does not
+    hairpin, so curling the public address from the instance times out even
+    when everything is fine.
+
+    Retried, because the API has just restarted and a connection refused in
+    the first few seconds means nothing.
+    """
+    url = CFG.get("health_url")
+    if not url:
+        print("  no health_url in config.json — skipping")
+        return True
+
+    print(f"  checking {url} from here")
+    interval = 5
+    deadline = time.time() + wait
+    # Bounded by attempts as well as by the clock. A loop whose only exit is
+    # elapsed time spins if sleep ever does nothing, and a CI step that spins
+    # burns the job's whole timeout before saying anything.
+    max_tries = max(1, wait // interval + 2)
+    last = "no attempt"
+    attempt = 0
+    while time.time() < deadline and attempt < max_tries:
+        attempt += 1
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "vendorsourcing-ci"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                if 200 <= r.status < 300:
+                    print(f"  HTTP {r.status} after {attempt} "
+                          f"{'try' if attempt == 1 else 'tries'}")
+                    return True
+                last = f"HTTP {r.status}"
+        except urllib.error.HTTPError as e:
+            last = f"HTTP {e.code}"
+        except Exception as e:                     # URLError, timeouts, TLS
+            last = f"{type(e).__name__}: {str(e)[:100]}"
+        if attempt % 4 == 0:
+            print(f"    still {last} — {int(deadline - time.time())}s left")
+        time.sleep(interval)
+
+    print(f"  never came back healthy. Last: {last}")
+    return False
 
 
 def health(inst: dict) -> None:
