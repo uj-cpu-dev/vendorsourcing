@@ -276,6 +276,13 @@ def run_remote(instance_id: str, lines: list[str], label: str,
     ssm = boto3.client("ssm", region_name=REGION)
     script = "\n".join(lines)
 
+    # SSM runs this with /bin/sh. On Ubuntu that is dash, which has no
+    # pipefail, so `set -o pipefail` aborts on line 1 with "Illegal option"
+    # before anything runs. Rewritten here rather than trusted to every
+    # caller: the constraint belongs with the function that knows about it.
+    # Anything needing bash goes through as_app(), which runs `bash -lc`.
+    script = script.replace("set -euo pipefail", "set -eu")
+
     print(f"\n\033[1m── {label}\033[0m")
     try:
         cmd = ssm.send_command(
@@ -395,7 +402,7 @@ def cmd_deploy(inst: dict, sha: str) -> None:
     ref = sha or f"origin/{BRANCH}"
 
     run_remote(inst["InstanceId"], [
-        "set -euo pipefail",
+        "set -eu",
 
         # Record what is running BEFORE touching anything, so --rollback has
         # a real previous deploy to return to rather than a guess from the log.
@@ -443,7 +450,7 @@ def cmd_rollback(inst: dict) -> None:
     # the middle of that chain, which is exactly the kind of precedence that
     # reads fine and does the wrong thing.
     run_remote(inst["InstanceId"], [
-        "set -euo pipefail",
+        "set -eu",
         f"[ -f {STATE} ] || {{ echo 'No {STATE} — nothing has been deployed by "
         "this workflow yet, so there is no previous commit to go back to.'; "
         "exit 1; }",
