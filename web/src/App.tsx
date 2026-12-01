@@ -126,6 +126,7 @@ export default function App() {
     news:     'Market news',
     settings: 'Settings',
     queue: 'Queue',
+    mx: 'MX resolver',
   }[tab];
 
   const subtitle = {
@@ -135,6 +136,7 @@ export default function App() {
     news:     'Housing stories worth knowing about',
     settings: 'Countries, data protection and your markets',
     queue: 'Sites waiting to be read. Free — these are websites, not searches.',
+    mx: 'Which of a harvest list can actually receive mail. The file stays on your machine.',
   }[tab];
 
   return (

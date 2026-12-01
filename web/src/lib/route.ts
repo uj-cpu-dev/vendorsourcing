@@ -31,6 +31,7 @@ const PATHS: Record<TabId, string> = {
   news:     '/news',
   settings: '/settings',
   queue: '/queue',
+  mx: '/mx-resolver',
 };
 
 const BY_PATH = new Map<string, TabId>(

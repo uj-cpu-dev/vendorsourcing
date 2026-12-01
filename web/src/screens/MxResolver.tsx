@@ -120,7 +120,7 @@ function chunk<T>(xs: T[], n: number): T[][] {
   return out;
 }
 
-export default function MxResolver(): JSX.Element {
+export default function MxResolver() {
   const [phase, setPhase] = useState<Phase>('idle');
   const [note, setNote] = useState('');
   const [file, setFile] = useState<Parsed | null>(null);
@@ -157,7 +157,8 @@ export default function MxResolver(): JSX.Element {
     const batches = chunk(parsed.domains, BATCH);
     for (let i = 0; i < batches.length; i++) {
       try {
-        await api.post('/api/mx/domains', { domains: batches[i] });
+        await api('/api/mx/domains', {
+          method: 'POST', body: { domains: batches[i] } });
       } catch {
         setNote(`batch ${i + 1} of ${batches.length} did not go through — `
           + 'the rest carried on, press Check again to retry it');
@@ -172,15 +173,17 @@ export default function MxResolver(): JSX.Element {
   /** How much is left overall, and what we know about this file's domains. */
   const refresh = useCallback(async (parsed: Parsed) => {
     try {
-      const s = await api.get<{ pending: number }>('/api/mx/status');
+      const s = await api<{ pending: number }>('/api/mx/status');
       setPending(s.pending);
     } catch { /* a missed poll is not worth shouting about */ }
     try {
       const known = new Map<string, Verdict>();
       for (const part of chunk(parsed.domains, BATCH)) {
-        const r = await api.post<{ verdicts: Record<string, Verdict> }>(
-          '/api/mx/verdicts', { domains: part });
-        for (const [d, v] of Object.entries(r.verdicts)) known.set(d, v);
+        const r = await api<{ verdicts: Record<string, Verdict> }>(
+          '/api/mx/verdicts', { method: 'POST', body: { domains: part } });
+        for (const [d, v] of Object.entries(r.verdicts) as [string, Verdict][]) {
+          known.set(d, v);
+        }
       }
       setVerdicts(known);
       const answered = [...known.values()].filter((v) => v !== null).length;
@@ -294,7 +297,7 @@ export default function MxResolver(): JSX.Element {
   );
 }
 
-function Tile({ n, label }: { n: number; label: string }): JSX.Element {
+function Tile({ n, label }: { n: number; label: string }) {
   return (
     <div className="rounded-xl bg-slate-50 px-4 py-3">
       <div className="text-2xl font-semibold tabular-nums">{n.toLocaleString()}</div>
