@@ -1,17 +1,29 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 
 /**
- * The MX resolver. Give it a harvest CSV, get back the addresses that can
+ * The MX resolver. Give it harvest CSVs, get back the addresses that can
  * actually receive mail.
  *
- * THE FILE NEVER LEAVES THIS MACHINE.
+ * THE FILES NEVER LEAVE THIS MACHINE.
  *
  * Only the distinct domain names are posted — about 3MB of text for a
  * 440,000-row file, against 30MB for the file itself. The addresses are
  * read here, filtered here, and written back out here. The server only
  * ever learns that someone wanted to know about example.com, which is a
  * public fact anyway.
+ *
+ * NOTHING STARTS ON ITS OWN
+ *
+ * Picking a file reads and counts it, and stops. Queueing 400,000 domains
+ * because someone clicked the wrong row in a file dialog is not a thing
+ * that should be possible, so Start is a button.
+ *
+ * SEVERAL FILES AT ONCE
+ *
+ * Each file is its own row with its own progress and its own download.
+ * They share one answer table, so a domain that appears in two files is
+ * looked up once and both rows get it. One poll covers all of them.
  *
  * WHY THERE IS NO JOB TO TRACK
  *
@@ -25,7 +37,7 @@ import { api } from '../api';
  *   mx      has an MX record
  *   a       no MX, but an A record — RFC 5321 delivers there anyway
  *   dead    nothing at all, or a null MX
- *   null    nobody has asked yet, or DNS did not answer
+ *   absent  nobody has asked yet, or DNS did not answer
  *
  * Only 'mx' and 'a' go into the clean file. A domain with no answer is
  * left out rather than guessed at — that is the whole reason this tab
@@ -34,12 +46,14 @@ import { api } from '../api';
  */
 
 const BATCH = 2_000;
+const POLL_MS = 4_000;
 const EMAIL = /^[^@\s]+@([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/;
 
-type Verdict = 'mx' | 'a' | 'dead' | null;
-type Phase = 'idle' | 'reading' | 'queueing' | 'waiting' | 'ready';
+type Verdict = 'mx' | 'a' | 'dead';
+type State = 'ready' | 'queueing' | 'working' | 'done';
 
-interface Parsed {
+interface Row {
+  id: string;
   name: string;
   header: string | null;
   column: string;
@@ -47,6 +61,9 @@ interface Parsed {
   emailOf: string[];        // the address on each row, lowercased
   domains: string[];        // distinct, sorted
   unusable: number;
+  state: State;
+  queued: number;           // domains pushed so far, during 'queueing'
+  note: string;
 }
 
 /** Split one CSV line, respecting quotes. Harvest files quote names. */
@@ -73,7 +90,7 @@ function cells(line: string): string[] {
  * file often has no header worth trusting, and the column that holds the
  * most things shaped like an address is the one that holds addresses.
  */
-function parse(name: string, text: string): Parsed | string {
+function parse(name: string, text: string): Omit<Row, 'id' | 'state' | 'queued' | 'note'> | string {
   const all = text.replace(/^﻿/, '').split(/\r?\n/).filter((l) => l.trim());
   if (all.length === 0) return 'that file is empty';
 
@@ -120,183 +137,302 @@ function chunk<T>(xs: T[], n: number): T[][] {
   return out;
 }
 
-export default function MxResolver() {
-  const [phase, setPhase] = useState<Phase>('idle');
-  const [note, setNote] = useState('');
-  const [file, setFile] = useState<Parsed | null>(null);
-  const [sent, setSent] = useState(0);
-  const [pending, setPending] = useState<number | null>(null);
-  const [verdicts, setVerdicts] = useState<Map<string, Verdict>>(new Map());
-  const polling = useRef<number | null>(null);
+const n = (x: number) => x.toLocaleString();
 
-  const stopPolling = useCallback(() => {
-    if (polling.current !== null) {
-      window.clearInterval(polling.current);
-      polling.current = null;
-    }
+export default function MxResolver() {
+  const [rows, setRows] = useState<Row[]>([]);
+  const [verdicts, setVerdicts] = useState<Map<string, Verdict>>(new Map());
+  const [pending, setPending] = useState<number | null>(null);
+  const [note, setNote] = useState('');
+  const [reading, setReading] = useState(false);
+
+  // The poll tick runs on a timer, so it cannot close over state. These
+  // refs are what it reads instead.
+  const rowsRef = useRef<Row[]>([]);
+  const verdictsRef = useRef<Map<string, Verdict>>(new Map());
+  useEffect(() => { rowsRef.current = rows; }, [rows]);
+  useEffect(() => { verdictsRef.current = verdicts; }, [verdicts]);
+
+  /** Mark any working file whose domains all have answers as done. */
+  const settle = useCallback(() => {
+    setRows((rs) => rs.map((r) => {
+      if (r.state !== 'working') return r;
+      const left = r.domains.some((d) => !verdictsRef.current.has(d));
+      return left ? r : { ...r, state: 'done' };
+    }));
   }, []);
 
-  const onPick = useCallback(async (f: File) => {
-    stopPolling();
-    setPhase('reading');
-    setNote(`reading ${f.name}…`);
-    setVerdicts(new Map());
-    setSent(0);
-    setPending(null);
-    const text = await f.text();
-    const parsed = parse(f.name, text);
-    if (typeof parsed === 'string') {
-      setFile(null); setPhase('idle'); setNote(parsed);
-      return;
-    }
-    setFile(parsed);
-    setPhase('queueing');
-    setNote('');
-
-    // Queue the domains in batches. One failed batch costs one batch.
-    const batches = chunk(parsed.domains, BATCH);
-    for (let i = 0; i < batches.length; i++) {
-      try {
-        await api('/api/mx/domains', {
-          method: 'POST', body: { domains: batches[i] } });
-      } catch {
-        setNote(`batch ${i + 1} of ${batches.length} did not go through — `
-          + 'the rest carried on, press Check again to retry it');
-      }
-      setSent((n) => n + (batches[i]?.length ?? 0));
-    }
-    setPhase('waiting');
-    await refresh(parsed);
-    polling.current = window.setInterval(() => { void refresh(parsed); }, 4000);
-  }, [stopPolling]);
-
-  /** How much is left overall, and what we know about this file's domains. */
-  const refresh = useCallback(async (parsed: Parsed) => {
+  /** One sweep: how deep the queue is, then the answers we still lack. */
+  const tick = useCallback(async () => {
     try {
       const s = await api<{ pending: number }>('/api/mx/status');
       setPending(s.pending);
     } catch { /* a missed poll is not worth shouting about */ }
+
+    const want = new Set<string>();
+    for (const r of rowsRef.current) {
+      if (r.state !== 'working') continue;
+      for (const d of r.domains) if (!verdictsRef.current.has(d)) want.add(d);
+    }
+    if (want.size === 0) { settle(); return; }
+
     try {
-      const known = new Map<string, Verdict>();
-      for (const part of chunk(parsed.domains, BATCH)) {
-        const r = await api<{ verdicts: Record<string, Verdict> }>(
+      const found = new Map(verdictsRef.current);
+      for (const part of chunk([...want], BATCH)) {
+        const res = await api<{ verdicts: Record<string, Verdict | null> }>(
           '/api/mx/verdicts', { method: 'POST', body: { domains: part } });
-        for (const [d, v] of Object.entries(r.verdicts) as [string, Verdict][]) {
-          known.set(d, v);
+        for (const [d, v] of Object.entries(res.verdicts)) {
+          if (v !== null) found.set(d, v);   // only answers go in the map
         }
       }
-      setVerdicts(known);
-      const answered = [...known.values()].filter((v) => v !== null).length;
-      if (answered === parsed.domains.length) {
-        stopPolling();
-        setPhase('ready');
-      }
+      verdictsRef.current = found;
+      setVerdicts(found);
+      settle();
     } catch {
       setNote('could not read the answers back just now — still trying');
     }
-  }, [stopPolling]);
+  }, [settle]);
 
-  const counts = useMemo(() => {
-    if (!file) return null;
-    let good = 0; let dead = 0; let unknown = 0;
-    for (const e of file.emailOf) {
-      const v = verdicts.get(e.slice(e.indexOf('@') + 1)) ?? null;
-      if (v === 'mx' || v === 'a') good++;
-      else if (v === 'dead') dead++;
-      else unknown++;
+  const active = rows.some((r) => r.state === 'working');
+  useEffect(() => {
+    if (!active) return;
+    const h = window.setInterval(() => { void tick(); }, POLL_MS);
+    return () => window.clearInterval(h);
+  }, [active, tick]);
+
+  /** Read and count the picked files. Nothing is sent anywhere yet. */
+  const onPick = useCallback(async (picked: File[]) => {
+    setReading(true);
+    setNote('');
+    const bad: string[] = [];
+    for (const f of picked) {
+      const parsed = parse(f.name, await f.text());
+      if (typeof parsed === 'string') { bad.push(`${f.name}: ${parsed}`); continue; }
+      setRows((rs) => [...rs, {
+        ...parsed,
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        state: 'ready', queued: 0, note: '',
+      }]);
     }
-    return { good, dead, unknown };
-  }, [file, verdicts]);
+    if (bad.length) setNote(bad.join(' · '));
+    setReading(false);
+  }, []);
 
-  const download = useCallback(() => {
-    if (!file) return;
+  /** Push one file's domains onto the queue, then start watching it. */
+  const start = useCallback(async (id: string) => {
+    const row = rowsRef.current.find((r) => r.id === id);
+    if (!row || row.state !== 'ready') return;
+    const patch = (f: (r: Row) => Row) =>
+      setRows((rs) => rs.map((r) => (r.id === id ? f(r) : r)));
+
+    patch((r) => ({ ...r, state: 'queueing', queued: 0, note: '' }));
+    const batches = chunk(row.domains, BATCH);
+    for (let i = 0; i < batches.length; i++) {
+      try {
+        await api('/api/mx/domains', { method: 'POST', body: { domains: batches[i] } });
+      } catch {
+        patch((r) => ({ ...r,
+          note: `batch ${i + 1} of ${batches.length} did not go through` }));
+      }
+      const got = batches[i]?.length ?? 0;
+      patch((r) => ({ ...r, queued: r.queued + got }));
+    }
+    patch((r) => ({ ...r, state: 'working' }));
+    void tick();
+  }, [tick]);
+
+  const remove = useCallback((id: string) => {
+    setRows((rs) => rs.filter((r) => r.id !== id));
+  }, []);
+
+  /** Per-file tallies, recomputed whenever an answer lands. */
+  const stats = useMemo(() => {
+    const m = new Map<string, { good: number; dead: number; unknown: number; answered: number }>();
+    for (const r of rows) {
+      let good = 0; let dead = 0; let unknown = 0;
+      for (const e of r.emailOf) {
+        const v = verdicts.get(e.slice(e.indexOf('@') + 1));
+        if (v === 'mx' || v === 'a') good++;
+        else if (v === 'dead') dead++;
+        else unknown++;
+      }
+      let answered = 0;
+      for (const d of r.domains) if (verdicts.has(d)) answered++;
+      m.set(r.id, { good, dead, unknown, answered });
+    }
+    return m;
+  }, [rows, verdicts]);
+
+  const download = useCallback((id: string) => {
+    const r = rowsRef.current.find((x) => x.id === id);
+    if (!r) return;
     const keep: string[] = [];
-    for (let i = 0; i < file.lines.length; i++) {
-      const e = file.emailOf[i]!;
-      const v = verdicts.get(e.slice(e.indexOf('@') + 1)) ?? null;
-      if (v === 'mx' || v === 'a') keep.push(file.lines[i]!);
+    for (let i = 0; i < r.lines.length; i++) {
+      const v = verdictsRef.current.get(r.emailOf[i]!.slice(r.emailOf[i]!.indexOf('@') + 1));
+      if (v === 'mx' || v === 'a') keep.push(r.lines[i]!);
     }
-    const body = (file.header ? [file.header, ...keep] : keep).join('\n') + '\n';
+    const body = (r.header ? [r.header, ...keep] : keep).join('\n') + '\n';
     const url = URL.createObjectURL(new Blob([body], { type: 'text/csv' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = file.name.replace(/\.csv$/i, '') + '-deliverable.csv';
+    a.download = r.name.replace(/\.csv$/i, '') + '-deliverable.csv';
     a.click();
     URL.revokeObjectURL(url);
-  }, [file, verdicts]);
+  }, []);
+
+  const readyCount = rows.filter((r) => r.state === 'ready').length;
 
   return (
     // No heading here: AppShell renders the title and subtitle from the
-    // maps in App.tsx. A screen that adds its own gets both, which is what
-    // the first version did.
+    // maps in App.tsx. A screen that adds its own gets both.
     <div className="space-y-6">
       <div className="rounded-xl border border-slate-200 p-5">
-        <label className="block text-sm font-medium mb-2">Choose a CSV</label>
-        <input
-          type="file"
-          accept=".csv,text/csv,text/plain"
-          disabled={phase === 'reading' || phase === 'queueing'}
-          onChange={(e) => { const f = e.target.files?.[0]; if (f) void onPick(f); }}
-          className="block text-sm"
-        />
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="text-sm font-medium">Add CSVs</label>
+          <input
+            type="file"
+            multiple
+            accept=".csv,text/csv,text/plain"
+            disabled={reading}
+            onChange={(e) => {
+              const fs = Array.from(e.target.files ?? []);
+              e.target.value = '';           // so the same file can be re-picked
+              if (fs.length) void onPick(fs);
+            }}
+            className="block text-sm"
+          />
+          {readyCount > 1 && (
+            <button
+              type="button"
+              onClick={() => {
+                for (const r of rowsRef.current) {
+                  if (r.state === 'ready') void start(r.id);
+                }
+              }}
+              className="rounded-lg border border-slate-300 text-sm font-medium px-3 py-1.5"
+            >
+              Start all {readyCount}
+            </button>
+          )}
+        </div>
+        <p className="text-xs text-slate-500 mt-2">
+          Picking a file only reads and counts it. Nothing is looked up until you press Start.
+        </p>
         {note && <p className="text-sm text-amber-700 mt-3">{note}</p>}
       </div>
 
-      {file && counts && (
-        <>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            <Tile n={file.lines.length} label="addresses" />
-            <Tile n={file.domains.length} label="distinct domains" />
-            <Tile n={counts.dead} label="cannot receive" />
-            <Tile n={counts.good} label="worth sending to" />
-          </div>
+      {rows.length === 0 ? (
+        <p className="text-sm text-slate-500">No files yet.</p>
+      ) : (
+        <div className="rounded-xl border border-slate-200 overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="text-xs text-slate-500 border-b border-slate-200">
+              <tr>
+                <th className="text-left font-medium px-4 py-3">File</th>
+                <th className="text-right font-medium px-4 py-3">Addresses</th>
+                <th className="text-right font-medium px-4 py-3">Domains</th>
+                <th className="text-left font-medium px-4 py-3 w-56">Progress</th>
+                <th className="text-right font-medium px-4 py-3">Dead</th>
+                <th className="text-right font-medium px-4 py-3">Deliverable</th>
+                <th className="px-4 py-3" />
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => {
+                const s = stats.get(r.id) ?? { good: 0, dead: 0, unknown: 0, answered: 0 };
+                const done = r.state === 'queueing' ? r.queued : s.answered;
+                const total = r.domains.length;
+                return (
+                  <tr key={r.id} className="border-b border-slate-100 last:border-0 align-top">
+                    <td className="px-4 py-3">
+                      <div className="font-medium break-all">{r.name}</div>
+                      <div className="text-xs text-slate-500">
+                        column <code className="px-1 bg-slate-100 rounded">{r.column}</code>
+                        {r.unusable > 0 && <> · {n(r.unusable)} unusable</>}
+                      </div>
+                      {r.note && <div className="text-xs text-amber-700 mt-1">{r.note}</div>}
+                    </td>
+                    <td className="px-4 py-3 text-right tabular-nums">{n(r.lines.length)}</td>
+                    <td className="px-4 py-3 text-right tabular-nums">{n(total)}</td>
+                    <td className="px-4 py-3">
+                      <Progress row={r} done={done} total={total} />
+                    </td>
+                    <td className="px-4 py-3 text-right tabular-nums text-slate-500">
+                      {r.state === 'ready' ? '—' : n(s.dead)}
+                    </td>
+                    <td className="px-4 py-3 text-right tabular-nums font-medium">
+                      {r.state === 'ready' ? '—' : n(s.good)}
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="flex items-center justify-end gap-2">
+                        {r.state === 'ready' ? (
+                          <button
+                            type="button"
+                            onClick={() => void start(r.id)}
+                            className="rounded-lg bg-slate-900 text-white text-sm font-medium px-4 py-2"
+                          >
+                            Start
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => download(r.id)}
+                            disabled={s.good === 0}
+                            className="rounded-lg bg-slate-900 text-white text-sm font-medium px-3 py-2 disabled:opacity-40"
+                          >
+                            Download
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => remove(r.id)}
+                          title="Remove this file from the list"
+                          className="text-slate-400 hover:text-slate-700 px-1"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
 
-          <div className="rounded-xl border border-slate-200 p-5 space-y-2">
-            <p className="text-sm">
-              Read the column <code className="px-1 bg-slate-100 rounded">{file.column}</code>
-              {file.unusable > 0 && <> · {file.unusable.toLocaleString()} rows had no usable address</>}
-            </p>
-            {phase === 'queueing' && (
-              <p className="text-sm text-slate-500">
-                queueing {sent.toLocaleString()} of {file.domains.length.toLocaleString()} domains…
-              </p>
-            )}
-            {phase === 'waiting' && (
-              <p className="text-sm text-slate-500">
-                {counts.unknown.toLocaleString()} still to resolve
-                {pending !== null && <> · {pending.toLocaleString()} waiting across everything queued</>}
-                . This keeps going if you close the tab.
-              </p>
-            )}
-            {phase === 'ready' && (
-              <p className="text-sm text-emerald-700">Every domain in this file has an answer.</p>
-            )}
-            <button
-              type="button"
-              onClick={download}
-              disabled={counts.good === 0}
-              className="mt-2 rounded-lg bg-slate-900 text-white text-sm font-medium px-4 py-2 disabled:opacity-40"
-            >
-              Download {counts.good.toLocaleString()} deliverable rows
-            </button>
-            {counts.unknown > 0 && (
-              <p className="text-xs text-slate-500">
-                The {counts.unknown.toLocaleString()} without an answer are left out of
-                that file rather than guessed at. Come back when they have one.
-              </p>
-            )}
-          </div>
-        </>
+      {rows.length > 0 && (
+        <p className="text-xs text-slate-500">
+          {pending !== null && <>{n(pending)} domains waiting across everything ever queued. </>}
+          Answers are kept, so closing this tab loses nothing — the worker carries on and
+          the same file opened tomorrow is finished the moment you press Start. Domains
+          with no answer are left out of the download rather than guessed at.
+        </p>
       )}
     </div>
   );
 }
 
-function Tile({ n, label }: { n: number; label: string }) {
+function Progress({ row, done, total }: { row: Row; done: number; total: number }) {
+  const pct = total === 0 ? 0 : Math.round((done / total) * 100);
+  const label =
+    row.state === 'ready'    ? 'not started'
+  : row.state === 'queueing' ? `queueing ${n(done)} of ${n(total)}`
+  : row.state === 'done'     ? 'every domain has an answer'
+  :                            `${n(done)} of ${n(total)} resolved`;
   return (
-    <div className="rounded-xl bg-slate-50 px-4 py-3">
-      <div className="text-2xl font-semibold tabular-nums">{n.toLocaleString()}</div>
-      <div className="text-xs text-slate-500">{label}</div>
+    <div>
+      <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+        <div
+          className={`h-full transition-all duration-500 ${
+            row.state === 'done' ? 'bg-emerald-500' : 'bg-slate-900'}`}
+          style={{ width: `${row.state === 'ready' ? 0 : pct}%` }}
+        />
+      </div>
+      <div className={`text-xs mt-1 ${
+        row.state === 'done' ? 'text-emerald-700' : 'text-slate-500'}`}>
+        {label}{row.state !== 'ready' && row.state !== 'done' && ` · ${pct}%`}
+      </div>
     </div>
   );
 }
