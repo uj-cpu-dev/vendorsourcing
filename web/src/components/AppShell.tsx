@@ -1,15 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import {
-  ChevronsLeft,
-  ChevronsRight,
-  LayoutDashboard,
-  Newspaper,
-  Search,
-  Settings as Cog,
-  Users,
-  Zap,
-  ListChecks,
-} from 'lucide-react';
+import { ChevronsLeft, ChevronsRight, LayoutDashboard, Newspaper, Search, Settings as Cog, Users, Zap, ListChecks, ShieldCheck } from 'lucide-react';
 import { WorkerDot } from './worker';
 
 /**
@@ -31,7 +21,7 @@ import { WorkerDot } from './worker';
  * unrelated surfaces rather than one object.
  */
 
-export type TabId = 'overview' | 'vendors' | 'search' | 'news' | 'settings' | 'queue';
+export type TabId = 'overview' | 'vendors' | 'search' | 'news' | 'settings' | 'queue' | 'mx';
 
 interface NavItem {
   id: TabId; label: string; Icon: typeof Users; hint: string;
@@ -49,6 +39,8 @@ const GROUPS: { label: string; items: NavItem[] }[] = [
         hint: 'Everyone we have found' },
       { id: 'queue', label: 'Queue', Icon: ListChecks,
         hint: 'Sites waiting to be read' },
+      { id: 'mx', label: 'MX resolver', Icon: ShieldCheck,
+        hint: 'which of a harvest list can receive mail' },
       { id: 'search', label: 'Sourcing', Icon: Search,
         hint: 'Go and find more' },
     ],

@@ -10,6 +10,7 @@ import AppShell from './components/AppShell';
 import { useRoute } from './lib/route';
 import Overview from './screens/Overview';
 import Queue from './screens/Queue';
+import MxResolver from './screens/MxResolver';
 import RobotWidget from './components/RobotWidget';
 import StickyNotes from './components/StickyNotes';
 import ActivityFeed from './components/ActivityFeed';
@@ -194,6 +195,7 @@ export default function App() {
       {tab === 'search'   && <NewSearch isAdmin={isAdmin} onStarted={startedJob} />}
       {tab === 'news'     && <News />}
       {tab === 'queue'     && <Queue />}
+      {tab === 'mx' && <MxResolver />}
       {tab === 'settings' && <Settings isAdmin={isAdmin} />}
     </AppShell>
   );
