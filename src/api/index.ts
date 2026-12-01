@@ -12,6 +12,7 @@ import jobRoutes from './routes/jobs.js';
 import newsRoutes from './routes/news.js';
 import noteRoutes from './routes/notes.js';
 import osmRoutes from './routes/osm.js';
+import mxRoutes from './routes/mx.js';
 
 export async function build(): Promise<FastifyInstance> {
   const app = Fastify({
@@ -69,6 +70,7 @@ export async function build(): Promise<FastifyInstance> {
   await app.register(newsRoutes);
   await app.register(noteRoutes);
   await app.register(osmRoutes);
+  await app.register(mxRoutes);
 
   app.get('/api/health', async () => {
     const { rows } = await appPool.query('select 1 as ok');

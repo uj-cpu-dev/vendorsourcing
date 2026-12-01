@@ -35,6 +35,7 @@ import { env } from '../lib/env.js';
 import { runSweep } from './sweep.js';
 import { runCrawl, crawlDefaults } from './crawl.js';
 import { runOsmCrawl, pendingOsmOrgs } from './osm.js';
+import { runMxBatch, pendingMxCount } from './mxqueue.js';
 import { runNews, pruneNews } from './news.js';
 
 const IDLE_MS = Number(process.env.WORKER_POLL_MS ?? 5_000);
@@ -406,7 +407,18 @@ async function tick(): Promise<boolean> {
     }
   }
 
-  return backlog.length > 0 || osm.length > 0;
+  // The resolver tab's queue. A batch is 2,000 domains at about 200 a
+  // second, so roughly ten seconds -- nowhere near the watchdog's
+  // patience, which is why this needs no heartbeat of its own.
+  const mxWaiting = await pendingMxCount();
+  if (mxWaiting > 0) {
+    log(`mx resolver: ${mxWaiting} domains waiting`);
+    const r = await runMxBatch({ log: (m) => log(`  ${m}`) });
+    log(`  mx batch — ${r.checked} checked, ${r.settled} settled, `
+      + `${r.unanswered} no answer`);
+  }
+
+  return backlog.length > 0 || osm.length > 0 || mxWaiting > 0;
 }
 
 async function main(): Promise<void> {
