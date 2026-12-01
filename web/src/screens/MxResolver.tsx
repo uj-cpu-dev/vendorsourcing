@@ -226,15 +226,10 @@ export default function MxResolver() {
   }, [file, verdicts]);
 
   return (
+    // No heading here: AppShell renders the title and subtitle from the
+    // maps in App.tsx. A screen that adds its own gets both, which is what
+    // the first version did.
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold">MX resolver</h1>
-        <p className="text-sm text-slate-500 mt-1">
-          Which of a harvest list can actually receive mail. The file stays on
-          this machine — only the domain names are sent.
-        </p>
-      </div>
-
       <div className="rounded-xl border border-slate-200 p-5">
         <label className="block text-sm font-medium mb-2">Choose a CSV</label>
         <input
