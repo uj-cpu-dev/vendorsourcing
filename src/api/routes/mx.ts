@@ -1,7 +1,8 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { withUser } from '../../lib/db.js';
-import { snapshotsEnabled, snapshotKey, putUrl, getUrl } from '../../lib/mxsnapshot.js';
+import { snapshotsEnabled, snapshotKey, putUrl, getUrl, headSize, remove }
+  from '../../lib/mxsnapshot.js';
 
 /**
  * The MX resolver tab's endpoints.
@@ -12,8 +13,10 @@ import { snapshotsEnabled, snapshotKey, putUrl, getUrl } from '../../lib/mxsnaps
  *   POST /api/mx/runs       record that a file was fed in
  *   POST /api/mx/runs/:id   fill in that run's totals once it finishes
  *   GET  /api/mx/runs       the last 50 runs, newest first
- *   POST /api/mx/runs/:id/snapshot-url   a presigned PUT for the result
- *   GET  /api/mx/runs/:id/download       a presigned GET for it later
+ *   POST   /api/mx/runs/:id/snapshot-url  a presigned PUT for the result
+ *   POST   /api/mx/runs/:id/snapshot      confirm it landed, and record it
+ *   GET    /api/mx/runs/:id/download      a presigned GET for it later
+ *   DELETE /api/mx/runs/:id               remove the file and the row
  *
  * The snapshot bytes never pass through here: the browser PUTs straight
  * to S3 with a signed URL. A country list is tens of megabytes and has
@@ -62,9 +65,9 @@ const runDone = z.object({
   deliverable: z.number().int().min(0),
   dead:        z.number().int().min(0),
   unresolved:  z.number().int().min(0).optional(),
-  key:         z.string().max(400).optional(),
-  bytes:       z.number().int().min(0).optional(),
 });
+
+const snapshotDone = z.object({ key: z.string().min(1).max(400) });
 
 function clean(raw: string[]): string[] {
   const out = new Set<string>();
@@ -185,15 +188,12 @@ export default async function mxRoutes(app: FastifyInstance): Promise<void> {
       // already have, which happens when totals are refreshed.
       const r = await c.query(
         `update mx_run
-            set deliverable    = $2,
-                dead           = $3,
-                unresolved     = coalesce($4, unresolved),
-                s3_key         = coalesce($5, s3_key),
-                snapshot_bytes = coalesce($6, snapshot_bytes),
-                finished_at    = now()
+            set deliverable = $2,
+                dead        = $3,
+                unresolved  = coalesce($4, unresolved),
+                finished_at = now()
           where id = $1`,
-        [id, v.deliverable, v.dead, v.unresolved ?? null,
-         v.key ?? null, v.bytes ?? null],
+        [id, v.deliverable, v.dead, v.unresolved ?? null],
       );
       if ((r.rowCount ?? 0) === 0) return reply.code(404).send({ error: 'no such run' });
       return { ok: true };
@@ -216,6 +216,72 @@ export default async function mxRoutes(app: FastifyInstance): Promise<void> {
       if (!row) return reply.code(404).send({ error: 'no such run' });
       const key = snapshotKey(id, row.filename);
       return { url: await putUrl(key), key };
+    });
+  });
+
+  /**
+   * Called after the browser's PUT. The key is only written once we have
+   * looked in the bucket and found the object: a PUT can answer 200 and
+   * still leave nothing fetchable, and a History row offering a download
+   * that 404s is worse than one that admits it has no file.
+   */
+  app.post('/api/mx/runs/:id/snapshot', auth, async (req, reply) => {
+    const id = String((req.params as { id?: string }).id ?? '');
+    if (!RUN_ID.test(id)) return reply.code(400).send({ error: 'bad run id' });
+    const parsed = snapshotDone.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'send { key }' });
+
+    return withUser(req.user!.sub, async (c) => {
+      const r = await c.query<{ filename: string }>(
+        `select filename from mx_run where id = $1`, [id],
+      );
+      const row = r.rows[0];
+      if (!row) return reply.code(404).send({ error: 'no such run' });
+
+      // The key is derived here, not trusted from the body, so nothing
+      // can point a run at an object belonging to something else.
+      const key = snapshotKey(id, row.filename);
+      if (parsed.data.key !== key) {
+        return reply.code(400).send({ error: 'that key is not this run' });
+      }
+
+      const bytes = await headSize(key);
+      if (bytes === null) {
+        return reply.code(409).send({
+          error: 'the upload is not in the bucket — nothing was recorded',
+        });
+      }
+      await c.query(
+        `update mx_run set s3_key = $2, snapshot_bytes = $3 where id = $1`,
+        [id, key, bytes],
+      );
+      return { ok: true, bytes };
+    });
+  });
+
+  app.delete('/api/mx/runs/:id', auth, async (req, reply) => {
+    const id = String((req.params as { id?: string }).id ?? '');
+    if (!RUN_ID.test(id)) return reply.code(400).send({ error: 'bad run id' });
+    return withUser(req.user!.sub, async (c) => {
+      const r = await c.query<{ s3_key: string | null }>(
+        `select s3_key from mx_run where id = $1`, [id],
+      );
+      const row = r.rows[0];
+      if (!row) return reply.code(404).send({ error: 'no such run' });
+
+      // The object goes first. If that fails, the row stays and the file
+      // stays with it — better than a row vanishing while its file is
+      // left behind in the bucket with nothing pointing at it.
+      if (row.s3_key) {
+        const gone = await remove(row.s3_key);
+        if (!gone) {
+          return reply.code(502).send({
+            error: 'could not remove the file from S3 — nothing was deleted',
+          });
+        }
+      }
+      await c.query(`delete from mx_run where id = $1`, [id]);
+      return reply.code(204).send();
     });
   });
 

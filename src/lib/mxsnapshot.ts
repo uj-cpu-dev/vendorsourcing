@@ -1,4 +1,5 @@
-import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, GetObjectCommand,
+         HeadObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 /**
@@ -82,4 +83,34 @@ export async function getUrl(key: string, filename: string): Promise<string | nu
     }),
     { expiresIn: GET_TTL },
   );
+}
+
+/**
+ * How big the object is, or null if it is not there.
+ *
+ * This is the difference between "the browser said it uploaded" and
+ * "there is a file". A PUT can return 200 to the browser and still
+ * leave nothing we can find later — wrong key, wrong bucket, a retry
+ * that went somewhere else. A row is only marked saved once this says
+ * yes, so History never offers a download that does not exist.
+ */
+export async function headSize(key: string): Promise<number | null> {
+  if (!snapshotsEnabled()) return null;
+  try {
+    const r = await s3().send(new HeadObjectCommand({ Bucket: BUCKET, Key: key }));
+    return typeof r.ContentLength === 'number' ? r.ContentLength : 0;
+  } catch {
+    return null;        // NotFound, or no permission to look
+  }
+}
+
+/** Remove the object. Missing is success: the end state is the same. */
+export async function remove(key: string): Promise<boolean> {
+  if (!snapshotsEnabled()) return false;
+  try {
+    await s3().send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key }));
+    return true;
+  } catch {
+    return false;
+  }
 }

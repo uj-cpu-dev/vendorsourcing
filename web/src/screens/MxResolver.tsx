@@ -63,6 +63,7 @@ interface Row {
   queued: number;
   known: number;
   runId: string | null;
+  saved: 'no' | 'saving' | 'yes';
   note: string;
 }
 
@@ -106,7 +107,7 @@ function cells(line: string): string[] {
  * holding the most things shaped like an address is the one.
  */
 function parse(name: string, text: string):
-    Omit<Row, 'id' | 'state' | 'queued' | 'known' | 'runId' | 'note'> | string {
+    Omit<Row, 'id' | 'state' | 'queued' | 'known' | 'runId' | 'saved' | 'note'> | string {
   const all = text.replace(/^﻿/, '').split(/\r?\n/).filter((l) => l.trim());
   if (all.length === 0) return 'that file is empty';
 
@@ -240,7 +241,6 @@ function Active({ onSaved }: { onSaved: () => void }) {
   const [pending, setPending] = useState<number | null>(null);
   const [note, setNote] = useState('');
   const [reading, setReading] = useState(false);
-  const [busy, setBusy] = useState<string | null>(null);
 
   // The poll runs on a timer and cannot close over state; these are what
   // it reads instead.
@@ -322,7 +322,7 @@ function Active({ onSaved }: { onSaved: () => void }) {
       setRows((rs) => [...rs, {
         ...parsed,
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        state: 'ready', queued: 0, known, runId: null, note: '',
+        state: 'ready', queued: 0, known, runId: null, saved: 'no', note: '',
       }]);
     }
     if (bad.length) setNote(bad.join(' · '));
@@ -392,15 +392,8 @@ function Active({ onSaved }: { onSaved: () => void }) {
     return m;
   }, [rows, verdicts]);
 
-  /**
-   * Build the deliverable list, save it here, and put the same bytes in
-   * S3 so History can hand them back later. The local save happens
-   * first and never waits on the upload: you asked for a file.
-   */
-  const download = useCallback(async (id: string) => {
-    const r = rowsRef.current.find((x) => x.id === id);
-    if (!r) return;
-
+  /** The surviving rows and the tallies, built once and shared. */
+  const build = useCallback((r: Row) => {
     const keep: string[] = [];
     let good = 0; let dead = 0; let unknown = 0;
     for (let i = 0; i < r.lines.length; i++) {
@@ -411,69 +404,104 @@ function Active({ onSaved }: { onSaved: () => void }) {
     }
     const body = (r.header ? [r.header, ...keep] : keep).join('\n') + '\n';
     const outName = r.name.replace(/\.csv$/i, '') + '-deliverable.csv';
-    saveLocally(body, outName);
+    return { body, outName, good, dead, unknown };
+  }, []);
 
-    if (r.runId === null) return;        // no history row to attach it to
-    setBusy(id);
-    let key: string | undefined;
-    let bytes: number | undefined;
-
-    /*
-     * Say what actually broke. The first version of this swallowed every
-     * failure into one sentence, which meant a bucket with no CORS rule
-     * looked exactly like a working one — an afternoon lost to an error
-     * the page already knew about. Each step below names its own.
-     */
-    let why = '';
-    let signed: { url: string | null; key: string } | null = null;
+  /** Record the tallies against the run. Quiet: it is bookkeeping. */
+  const postTotals = useCallback(async (
+    runId: string, t: { good: number; dead: number; unknown: number },
+  ) => {
     try {
-      signed = await api<{ url: string | null; key: string }>(
-        `/api/mx/runs/${r.runId}/snapshot-url`, { method: 'POST' });
-    } catch {
-      why = 'the server could not sign an upload link. It usually means the API '
-          + 'has no AWS credentials — on EC2 in a container, check the instance '
-          + 'metadata hop limit is 2.';
-    }
-
-    if (signed && signed.url) {
-      const blob = new Blob([body], { type: 'text/csv' });
-      let res: Response | null = null;
-      try {
-        res = await fetch(signed.url, {
-          method: 'PUT',
-          body: blob,
-          headers: { 'Content-Type': 'text/csv' },
-        });
-      } catch {
-        // A cross-origin PUT that never gets a response is a CORS
-        // rejection far more often than it is a dead network.
-        why = 'the browser could not reach S3 at all. That is almost always the '
-            + "bucket's CORS rule — it has to allow PUT from this site.";
-      }
-      if (res && !res.ok) {
-        why = res.status === 403
-          ? 'S3 refused the upload (403). The signature or the region does not match.'
-          : `S3 refused the upload (${res.status}).`;
-      }
-      if (res && res.ok) { key = signed.key; bytes = blob.size; }
-    } else if (signed && !signed.url) {
-      why = 'snapshot storage is switched off on the server.';
-    }
-
-    if (why) {
-      setRows((rs) => rs.map((x) => x.id === id
-        ? { ...x, note: `The file saved here, but the copy for History did not: ${why}` }
-        : x));
-    }
-    try {
-      await api(`/api/mx/runs/${r.runId}`, {
+      await api(`/api/mx/runs/${runId}`, {
         method: 'POST',
-        body: { deliverable: good, dead, unresolved: unknown, key, bytes },
+        body: { deliverable: t.good, dead: t.dead, unresolved: t.unknown },
       });
       onSaved();
-    } catch { /* nicety */ }
-    setBusy(null);
+    } catch { /* bookkeeping */ }
   }, [onSaved]);
+
+  /** Just the file, on this machine. Nothing leaves. */
+  const downloadHere = useCallback((id: string) => {
+    const r = rowsRef.current.find((x) => x.id === id);
+    if (!r) return;
+    const t = build(r);
+    saveLocally(t.body, t.outName);
+    if (r.runId) void postTotals(r.runId, t);
+  }, [build, postTotals]);
+
+  /**
+   * Put the list in S3 so History can hand it back later.
+   *
+   * Its own button on purpose: this is the step where addresses leave
+   * the machine, and it should be chosen rather than happening as a
+   * side effect of asking for a download.
+   *
+   * Three steps, each with a failure worth naming: sign a URL, PUT to
+   * S3, then have the server look in the bucket and confirm the object
+   * is there. Only the third marks the row saved — a 200 from a PUT is
+   * not the same thing as a file existing.
+   */
+  const saveToHistory = useCallback(async (id: string) => {
+    const r = rowsRef.current.find((x) => x.id === id);
+    if (!r || r.runId === null || r.saved === 'saving') return;
+    const runId = r.runId;
+    const patch = (f: (x: Row) => Row) =>
+      setRows((rs) => rs.map((x) => (x.id === id ? f(x) : x)));
+
+    patch((x) => ({ ...x, saved: 'saving', note: '' }));
+    const t = build(r);
+    await postTotals(runId, t);
+
+    let signed: { url: string | null; key: string };
+    try {
+      signed = await api<{ url: string | null; key: string }>(
+        `/api/mx/runs/${runId}/snapshot-url`, { method: 'POST' });
+    } catch {
+      patch((x) => ({ ...x, saved: 'no',
+        note: 'The server could not sign an upload link. That usually means the '
+            + 'API has no AWS credentials — in a container on EC2, check the '
+            + 'instance metadata hop limit is 2.' }));
+      return;
+    }
+    if (!signed.url) {
+      patch((x) => ({ ...x, saved: 'no',
+        note: 'Snapshot storage is switched off on the server.' }));
+      return;
+    }
+
+    const blob = new Blob([t.body], { type: 'text/csv' });
+    let res: Response;
+    try {
+      res = await fetch(signed.url, {
+        method: 'PUT', body: blob, headers: { 'Content-Type': 'text/csv' },
+      });
+    } catch {
+      // A cross-origin PUT that never gets a reply is a CORS rejection
+      // far more often than it is a dead network.
+      patch((x) => ({ ...x, saved: 'no',
+        note: "The browser could not reach S3 at all. That is almost always the "
+            + "bucket's CORS rule — it has to allow PUT from this site." }));
+      return;
+    }
+    if (!res.ok) {
+      patch((x) => ({ ...x, saved: 'no',
+        note: res.status === 403
+          ? 'S3 refused the upload (403). The signature or the region does not match.'
+          : `S3 refused the upload (${res.status}).` }));
+      return;
+    }
+
+    try {
+      await api(`/api/mx/runs/${runId}/snapshot`, {
+        method: 'POST', body: { key: signed.key } });
+      patch((x) => ({ ...x, saved: 'yes', note: '' }));
+      onSaved();
+    } catch {
+      patch((x) => ({ ...x, saved: 'no',
+        note: 'The upload reported success but the file is not in the bucket, so '
+            + 'nothing was recorded. Worth trying again.' }));
+    }
+  }, [build, postTotals, onSaved]);
 
   const readyCount = rows.filter((r) => r.state === 'ready').length;
 
@@ -576,14 +604,30 @@ function Active({ onSaved }: { onSaved: () => void }) {
                             Start
                           </button>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => void download(r.id)}
-                            disabled={s.good === 0 || busy === r.id}
-                            className="rounded-lg bg-slate-900 text-white text-sm font-medium px-3 py-2 disabled:opacity-40"
-                          >
-                            {busy === r.id ? 'Saving…' : 'Download'}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => downloadHere(r.id)}
+                              disabled={s.good === 0}
+                              className="rounded-lg border border-slate-300 text-sm font-medium px-3 py-2 disabled:opacity-40"
+                            >
+                              Download
+                            </button>
+                            {r.saved === 'yes' ? (
+                              <span className="text-sm text-emerald-700 font-medium px-2 whitespace-nowrap">
+                                Saved ✓
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void saveToHistory(r.id)}
+                                disabled={s.good === 0 || r.saved === 'saving' || r.runId === null}
+                                className="rounded-lg bg-slate-900 text-white text-sm font-medium px-3 py-2 disabled:opacity-40 whitespace-nowrap"
+                              >
+                                {r.saved === 'saving' ? 'Saving…' : 'Save to History'}
+                              </button>
+                            )}
+                          </>
                         )}
                         <button
                           type="button"
@@ -606,9 +650,10 @@ function Active({ onSaved }: { onSaved: () => void }) {
       {rows.length > 0 && (
         <p className="text-xs text-slate-500">
           {pending !== null && <>{n(pending)} domains waiting across everything ever queued. </>}
-          Downloading also files a copy under History, so you can fetch that exact list
-          again later without this file. Domains with no answer are left out rather than
-          guessed at.
+          Download keeps the file here and nothing leaves. Save to History also puts a
+          copy in S3 so you can fetch that exact list again from anywhere — that step
+          is the one where addresses leave this machine. Domains with no answer are
+          left out rather than guessed at.
         </p>
       )}
     </div>
@@ -669,7 +714,32 @@ function History({ reloadAt }: { reloadAt: number }) {
       const r = await api<{ url: string }>(`/api/mx/runs/${run.id}/download`);
       window.location.href = r.url;
     } catch {
-      setNote(`could not fetch ${run.filename} — the snapshot may have been removed`);
+      setNote(`Could not fetch ${run.filename}. The file may have been removed `
+            + `from the bucket.`);
+    }
+    setBusy(null);
+  }, []);
+
+  /**
+   * Remove the file and the row. The server deletes the object first
+   * and only drops the row if that worked, so a failure here leaves
+   * everything as it was rather than orphaning a file in the bucket.
+   */
+  const forget = useCallback(async (run: Run) => {
+    const what = run.hasFile
+      ? `Delete ${run.filename} from ${when(run.startedAt)}? The file is removed `
+        + `from S3 and the row goes with it. This cannot be undone.`
+      : `Remove the record of ${run.filename} from ${when(run.startedAt)}? `
+        + `There is no file attached to it.`;
+    if (!window.confirm(what)) return;
+    setBusy(run.id);
+    setNote('');
+    try {
+      await api(`/api/mx/runs/${run.id}`, { method: 'DELETE' });
+      setRuns((rs) => (rs ?? []).filter((x) => x.id !== run.id));
+    } catch {
+      setNote(`Could not delete ${run.filename}. Nothing was removed — the file `
+            + `and the row are both still there.`);
     }
     setBusy(null);
   }, []);
@@ -704,6 +774,7 @@ function History({ reloadAt }: { reloadAt: number }) {
               <th className="text-right font-medium px-4 py-2.5">Deliverable</th>
               <th className="text-right font-medium px-4 py-2.5">Dead</th>
               <th className="text-right font-medium px-4 py-2.5">No answer</th>
+              <th className="text-right font-medium px-4 py-2.5">File</th>
               <th className="px-4 py-2.5" />
             </tr>
           </thead>
@@ -724,20 +795,32 @@ function History({ reloadAt }: { reloadAt: number }) {
                 <td className="px-4 py-2.5 text-right tabular-nums text-slate-500">
                   {r.unresolved === null ? '—' : n(r.unresolved)}
                 </td>
+                <td className="px-4 py-2.5 text-right tabular-nums text-slate-500 whitespace-nowrap">
+                  {r.hasFile ? size(r.bytes) : <span className="text-slate-400">none</span>}
+                </td>
                 <td className="px-4 py-2.5">
-                  <div className="flex items-center justify-end">
-                    {r.hasFile ? (
+                  <div className="flex items-center justify-end gap-2">
+                    {r.hasFile && (
                       <button
                         type="button"
                         onClick={() => void fetchAgain(r)}
                         disabled={busy === r.id}
                         className="rounded-lg border border-slate-300 text-sm font-medium px-3 py-1.5 disabled:opacity-40 whitespace-nowrap"
                       >
-                        {busy === r.id ? 'Fetching…' : `Download ${size(r.bytes)}`}
+                        {busy === r.id ? 'Fetching…' : 'Download'}
                       </button>
-                    ) : (
-                      <span className="text-xs text-slate-400">no file</span>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => void forget(r)}
+                      disabled={busy === r.id}
+                      title={r.hasFile
+                        ? 'Delete the file from S3 and remove this row'
+                        : 'Remove this row'}
+                      className="rounded-lg border border-slate-300 text-sm font-medium px-3 py-1.5 text-rose-700 hover:bg-rose-50 disabled:opacity-40"
+                    >
+                      Delete
+                    </button>
                   </div>
                 </td>
               </tr>
@@ -747,9 +830,10 @@ function History({ reloadAt }: { reloadAt: number }) {
       </div>
 
       <p className="text-xs text-slate-500">
-        A run gets a file the first time you download it in Active. "No answer" is
-        domains whose DNS never replied — they are left out of the file rather than
-        guessed at, and they do not come back on their own.
+        A run gets a file when you press Save to History in Active. A row only says
+        it has one after the server has looked in the bucket and found it. "No answer"
+        is domains whose DNS never replied — left out of the file rather than guessed
+        at, and they do not come back on their own.
       </p>
     </div>
   );
