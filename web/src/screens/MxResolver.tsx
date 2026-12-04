@@ -77,12 +77,12 @@ interface Row {
   state: State;
   queued: number;           // domains pushed so far, during 'queueing'
   known: number;            // already answered when the file was picked
-  runId: number | null;
+  runId: string | null;
   note: string;
 }
 
 interface Run {
-  id: number;
+  id: string;
   filename: string;
   startedAt: string;
   finishedAt: string | null;
@@ -166,6 +166,21 @@ function chunk<T>(xs: T[], n: number): T[][] {
 }
 
 const n = (x: number) => x.toLocaleString();
+
+/**
+ * The run's id is made here, not by the database. A bigserial column
+ * needs a sequence, a sequence needs a grant of its own, and that grant
+ * was missing — every insert failed while the select beside it quietly
+ * returned nothing. Generating it here removes the sequence entirely.
+ * randomUUID needs a secure context, so there is a plain fallback.
+ */
+function newRunId(): string {
+  try {
+    const c = globalThis.crypto;
+    if (c && typeof c.randomUUID === 'function') return c.randomUUID();
+  } catch { /* fall through */ }
+  return `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
 
 export default function MxResolver() {
   const [rows, setRows] = useState<Row[]>([]);
@@ -280,18 +295,20 @@ export default function MxResolver() {
     const todo = row.domains.filter((d) => !verdictsRef.current.has(d));
     patch((r) => ({ ...r, state: 'queueing', queued: 0, note: '' }));
 
-    let runId: number | null = null;
+    const mine = newRunId();
+    let runId: string | null = null;
     try {
-      const r = await api<{ id: number }>('/api/mx/runs', {
+      await api<{ id: string }>('/api/mx/runs', {
         method: 'POST',
         body: {
+          id: mine,
           filename: row.name,
           addresses: row.lines.length,
           domains: row.domains.length,
           newDomains: todo.length,
         },
       });
-      runId = r.id;
+      runId = mine;
     } catch { /* the history is a nicety; never block the work for it */ }
     patch((r) => ({ ...r, runId }));
 
@@ -319,7 +336,7 @@ export default function MxResolver() {
    * because that runs inside a state updater, which must stay pure. The
    * ref is what stops a re-render posting the same run twice.
    */
-  const reported = useRef<Set<number>>(new Set());
+  const reported = useRef<Set<string>>(new Set());
   const [historyAt, setHistoryAt] = useState(0);   // bumped to reload the list
   useEffect(() => {
     for (const r of rows) {

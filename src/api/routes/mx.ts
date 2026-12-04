@@ -38,7 +38,13 @@ const body = z.object({
 
 // A filename is free text from a file dialog, so it is clipped rather
 // than validated. It is only ever rendered as text.
+// The id comes from the browser rather than a sequence. bigserial needs
+// a sequence, a sequence needs its own grant, and that grant was missing
+// — which is what made every insert here fail silently. See 038.
+const RUN_ID = /^[A-Za-z0-9_-]{8,64}$/;
+
 const runStart = z.object({
+  id:          z.string().regex(RUN_ID),
   filename:    z.string().min(1).max(300),
   addresses:   z.number().int().min(0),
   domains:     z.number().int().min(0),
@@ -144,18 +150,19 @@ export default async function mxRoutes(app: FastifyInstance): Promise<void> {
     }
     const v = parsed.data;
     return withUser(req.user!.sub, async (c) => {
-      const r = await c.query<{ id: string }>(
-        `insert into mx_run (filename, addresses, domains, new_domains)
-         values ($1, $2, $3, $4) returning id`,
-        [v.filename.slice(0, 300), v.addresses, v.domains, v.newDomains],
+      await c.query(
+        `insert into mx_run (id, filename, addresses, domains, new_domains)
+         values ($1, $2, $3, $4, $5)
+         on conflict (id) do nothing`,
+        [v.id, v.filename.slice(0, 300), v.addresses, v.domains, v.newDomains],
       );
-      return { id: Number(r.rows[0]!.id) };
+      return { id: v.id };
     });
   });
 
   app.post('/api/mx/runs/:id', auth, async (req, reply) => {
-    const id = Number((req.params as { id?: string }).id);
-    if (!Number.isInteger(id) || id <= 0) {
+    const id = String((req.params as { id?: string }).id ?? '');
+    if (!RUN_ID.test(id)) {
       return reply.code(400).send({ error: 'bad run id' });
     }
     const parsed = runDone.safeParse(req.body);
@@ -188,7 +195,7 @@ export default async function mxRoutes(app: FastifyInstance): Promise<void> {
       );
       return {
         runs: r.rows.map((x) => ({
-          id:          Number(x.id),
+          id:          x.id,
           filename:    x.filename,
           startedAt:   x.started_at,
           finishedAt:  x.finished_at,
