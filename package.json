@@ -18,6 +18,8 @@
     "crawl": "node dist/scripts/crawl.js"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1184.0",
+    "@aws-sdk/s3-request-presigner": "^3.1184.0",
     "@fastify/cors": "^11.3.0",
     "@node-rs/argon2": "^2.1.0",
     "fast-xml-parser": "^5.11.0",

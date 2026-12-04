@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { withUser } from '../../lib/db.js';
+import { snapshotsEnabled, snapshotKey, putUrl, getUrl } from '../../lib/mxsnapshot.js';
 
 /**
  * The MX resolver tab's endpoints.
@@ -11,6 +12,12 @@ import { withUser } from '../../lib/db.js';
  *   POST /api/mx/runs       record that a file was fed in
  *   POST /api/mx/runs/:id   fill in that run's totals once it finishes
  *   GET  /api/mx/runs       the last 50 runs, newest first
+ *   POST /api/mx/runs/:id/snapshot-url   a presigned PUT for the result
+ *   GET  /api/mx/runs/:id/download       a presigned GET for it later
+ *
+ * The snapshot bytes never pass through here: the browser PUTs straight
+ * to S3 with a signed URL. A country list is tens of megabytes and has
+ * no business sitting in a request body.
  *
  * NO ADDRESSES ARE SENT HERE, and that is the design rather than an
  * accident. The browser reads the CSV, pulls out the distinct domains and
@@ -54,6 +61,9 @@ const runStart = z.object({
 const runDone = z.object({
   deliverable: z.number().int().min(0),
   dead:        z.number().int().min(0),
+  unresolved:  z.number().int().min(0).optional(),
+  key:         z.string().max(400).optional(),
+  bytes:       z.number().int().min(0).optional(),
 });
 
 function clean(raw: string[]): string[] {
@@ -171,14 +181,58 @@ export default async function mxRoutes(app: FastifyInstance): Promise<void> {
     }
     const v = parsed.data;
     return withUser(req.user!.sub, async (c) => {
+      // coalesce: a later call without a key must not wipe the one we
+      // already have, which happens when totals are refreshed.
       const r = await c.query(
         `update mx_run
-            set deliverable = $2, dead = $3, finished_at = now()
+            set deliverable    = $2,
+                dead           = $3,
+                unresolved     = coalesce($4, unresolved),
+                s3_key         = coalesce($5, s3_key),
+                snapshot_bytes = coalesce($6, snapshot_bytes),
+                finished_at    = now()
           where id = $1`,
-        [id, v.deliverable, v.dead],
+        [id, v.deliverable, v.dead, v.unresolved ?? null,
+         v.key ?? null, v.bytes ?? null],
       );
       if ((r.rowCount ?? 0) === 0) return reply.code(404).send({ error: 'no such run' });
       return { ok: true };
+    });
+  });
+
+  // ── snapshots ──────────────────────────────────────────────────────
+
+  app.post('/api/mx/runs/:id/snapshot-url', auth, async (req, reply) => {
+    const id = String((req.params as { id?: string }).id ?? '');
+    if (!RUN_ID.test(id)) return reply.code(400).send({ error: 'bad run id' });
+    if (!snapshotsEnabled()) {
+      return reply.code(503).send({ error: 'snapshots are not configured' });
+    }
+    return withUser(req.user!.sub, async (c) => {
+      const r = await c.query<{ filename: string }>(
+        `select filename from mx_run where id = $1`, [id],
+      );
+      const row = r.rows[0];
+      if (!row) return reply.code(404).send({ error: 'no such run' });
+      const key = snapshotKey(id, row.filename);
+      return { url: await putUrl(key), key };
+    });
+  });
+
+  app.get('/api/mx/runs/:id/download', auth, async (req, reply) => {
+    const id = String((req.params as { id?: string }).id ?? '');
+    if (!RUN_ID.test(id)) return reply.code(400).send({ error: 'bad run id' });
+    return withUser(req.user!.sub, async (c) => {
+      const r = await c.query<{ s3_key: string | null; filename: string }>(
+        `select s3_key, filename from mx_run where id = $1`, [id],
+      );
+      const row = r.rows[0];
+      if (!row) return reply.code(404).send({ error: 'no such run' });
+      if (!row.s3_key) return reply.code(404).send({ error: 'no snapshot for that run' });
+      const url = await getUrl(row.s3_key,
+        row.filename.replace(/\.csv$/i, '') + '-deliverable.csv');
+      if (!url) return reply.code(503).send({ error: 'snapshots are not configured' });
+      return { url };
     });
   });
 
@@ -187,13 +241,16 @@ export default async function mxRoutes(app: FastifyInstance): Promise<void> {
       const r = await c.query<{
         id: string; filename: string; started_at: Date; finished_at: Date | null;
         addresses: number; domains: number; new_domains: number;
-        deliverable: number | null; dead: number | null;
+        deliverable: number | null; dead: number | null; unresolved: number | null;
+        s3_key: string | null; snapshot_bytes: string | null;
       }>(
         `select id, filename, started_at, finished_at,
-                addresses, domains, new_domains, deliverable, dead
+                addresses, domains, new_domains,
+                deliverable, dead, unresolved, s3_key, snapshot_bytes
            from mx_run order by started_at desc limit 50`,
       );
       return {
+        snapshots: snapshotsEnabled(),
         runs: r.rows.map((x) => ({
           id:          x.id,
           filename:    x.filename,
@@ -204,6 +261,10 @@ export default async function mxRoutes(app: FastifyInstance): Promise<void> {
           newDomains:  x.new_domains,
           deliverable: x.deliverable,
           dead:        x.dead,
+          unresolved:  x.unresolved,
+          // bigint comes back as a string from pg; the UI wants a number
+          bytes:       x.snapshot_bytes === null ? null : Number(x.snapshot_bytes),
+          hasFile:     x.s3_key !== null,
         })),
       };
     }));
