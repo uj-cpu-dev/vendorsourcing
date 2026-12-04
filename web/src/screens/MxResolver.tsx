@@ -25,6 +25,19 @@ import { api } from '../api';
  * They share one answer table, so a domain that appears in two files is
  * looked up once and both rows get it. One poll covers all of them.
  *
+ * WHAT YOU ALREADY KNOW IS FREE
+ *
+ * Picking a file asks which of its domains already have answers. That is
+ * a read; it queues nothing. A list that overlaps last month's is mostly
+ * answered before you press anything, and Start only queues the rest, so
+ * the second run of a country costs a fraction of the first.
+ *
+ * THE HISTORY
+ *
+ * Starting a file opens a row in mx_run; finishing it fills in the
+ * totals. That table is only the note of what was fed in and when — the
+ * answers live in mx_domain and outlive it.
+ *
  * WHY THERE IS NO JOB TO TRACK
  *
  * Domains are queued, the worker drains the queue, and the answers live in
@@ -63,7 +76,21 @@ interface Row {
   unusable: number;
   state: State;
   queued: number;           // domains pushed so far, during 'queueing'
+  known: number;            // already answered when the file was picked
+  runId: number | null;
   note: string;
+}
+
+interface Run {
+  id: number;
+  filename: string;
+  startedAt: string;
+  finishedAt: string | null;
+  addresses: number;
+  domains: number;
+  newDomains: number;
+  deliverable: number | null;
+  dead: number | null;
 }
 
 /** Split one CSV line, respecting quotes. Harvest files quote names. */
@@ -90,7 +117,8 @@ function cells(line: string): string[] {
  * file often has no header worth trusting, and the column that holds the
  * most things shaped like an address is the one that holds addresses.
  */
-function parse(name: string, text: string): Omit<Row, 'id' | 'state' | 'queued' | 'note'> | string {
+function parse(name: string, text: string):
+    Omit<Row, 'id' | 'state' | 'queued' | 'known' | 'runId' | 'note'> | string {
   const all = text.replace(/^﻿/, '').split(/\r?\n/).filter((l) => l.trim());
   if (all.length === 0) return 'that file is empty';
 
@@ -200,7 +228,11 @@ export default function MxResolver() {
     return () => window.clearInterval(h);
   }, [active, tick]);
 
-  /** Read and count the picked files. Nothing is sent anywhere yet. */
+  /**
+   * Read and count the picked files, and ask which of their domains we
+   * already have answers for. That lookup is a read — it queues nothing
+   * — so a file you have seen before shows its real numbers at once.
+   */
   const onPick = useCallback(async (picked: File[]) => {
     setReading(true);
     setNote('');
@@ -208,25 +240,62 @@ export default function MxResolver() {
     for (const f of picked) {
       const parsed = parse(f.name, await f.text());
       if (typeof parsed === 'string') { bad.push(`${f.name}: ${parsed}`); continue; }
+
+      let known = 0;
+      try {
+        const found = new Map(verdictsRef.current);
+        for (const part of chunk(parsed.domains, BATCH)) {
+          const res = await api<{ verdicts: Record<string, Verdict | null> }>(
+            '/api/mx/verdicts', { method: 'POST', body: { domains: part } });
+          for (const [d, v] of Object.entries(res.verdicts)) if (v !== null) found.set(d, v);
+        }
+        verdictsRef.current = found;
+        setVerdicts(found);
+        for (const d of parsed.domains) if (found.has(d)) known++;
+      } catch {
+        bad.push(`${f.name}: could not check what is already known — Start still works`);
+      }
+
       setRows((rs) => [...rs, {
         ...parsed,
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        state: 'ready', queued: 0, note: '',
+        state: 'ready', queued: 0, known, runId: null, note: '',
       }]);
     }
     if (bad.length) setNote(bad.join(' · '));
     setReading(false);
   }, []);
 
-  /** Push one file's domains onto the queue, then start watching it. */
+  /**
+   * Queue what we do not already know, and open a row in the history.
+   * Domains with an answer are skipped: re-uploading last month's list
+   * costs one lookup, not a second resolve.
+   */
   const start = useCallback(async (id: string) => {
     const row = rowsRef.current.find((r) => r.id === id);
     if (!row || row.state !== 'ready') return;
     const patch = (f: (r: Row) => Row) =>
       setRows((rs) => rs.map((r) => (r.id === id ? f(r) : r)));
 
+    const todo = row.domains.filter((d) => !verdictsRef.current.has(d));
     patch((r) => ({ ...r, state: 'queueing', queued: 0, note: '' }));
-    const batches = chunk(row.domains, BATCH);
+
+    let runId: number | null = null;
+    try {
+      const r = await api<{ id: number }>('/api/mx/runs', {
+        method: 'POST',
+        body: {
+          filename: row.name,
+          addresses: row.lines.length,
+          domains: row.domains.length,
+          newDomains: todo.length,
+        },
+      });
+      runId = r.id;
+    } catch { /* the history is a nicety; never block the work for it */ }
+    patch((r) => ({ ...r, runId }));
+
+    const batches = chunk(todo, BATCH);
     for (let i = 0; i < batches.length; i++) {
       try {
         await api('/api/mx/domains', { method: 'POST', body: { domains: batches[i] } });
@@ -244,6 +313,30 @@ export default function MxResolver() {
   const remove = useCallback((id: string) => {
     setRows((rs) => rs.filter((r) => r.id !== id));
   }, []);
+
+  /**
+   * Fill in a run's totals once its file is done. Kept out of settle()
+   * because that runs inside a state updater, which must stay pure. The
+   * ref is what stops a re-render posting the same run twice.
+   */
+  const reported = useRef<Set<number>>(new Set());
+  const [historyAt, setHistoryAt] = useState(0);   // bumped to reload the list
+  useEffect(() => {
+    for (const r of rows) {
+      if (r.state !== 'done' || r.runId === null) continue;
+      if (reported.current.has(r.runId)) continue;
+      reported.current.add(r.runId);
+      const id = r.runId;
+      let good = 0; let dead = 0;
+      for (const e of r.emailOf) {
+        const v = verdictsRef.current.get(e.slice(e.indexOf('@') + 1));
+        if (v === 'mx' || v === 'a') good++; else if (v === 'dead') dead++;
+      }
+      void api(`/api/mx/runs/${id}`, {
+        method: 'POST', body: { deliverable: good, dead },
+      }).then(() => setHistoryAt((n) => n + 1)).catch(() => { /* nicety */ });
+    }
+  }, [rows]);
 
   /** Per-file tallies, recomputed whenever an answer lands. */
   const stats = useMemo(() => {
@@ -340,7 +433,7 @@ export default function MxResolver() {
             <tbody>
               {rows.map((r) => {
                 const s = stats.get(r.id) ?? { good: 0, dead: 0, unknown: 0, answered: 0 };
-                const done = r.state === 'queueing' ? r.queued : s.answered;
+                const done = r.state === 'queueing' ? r.known + r.queued : s.answered;
                 const total = r.domains.length;
                 return (
                   <tr key={r.id} className="border-b border-slate-100 last:border-0 align-top">
@@ -350,6 +443,17 @@ export default function MxResolver() {
                         column <code className="px-1 bg-slate-100 rounded">{r.column}</code>
                         {r.unusable > 0 && <> · {n(r.unusable)} unusable</>}
                       </div>
+                      {r.state === 'ready' && (
+                        <div className="text-xs text-slate-500 mt-1">
+                          {r.known === 0
+                            ? <>all {n(r.domains.length)} domains are new</>
+                            : r.known === r.domains.length
+                              ? <span className="text-emerald-700">
+                                  already answered — Start just builds the file
+                                </span>
+                              : <>{n(r.known)} already answered · <strong>{n(r.domains.length - r.known)} new</strong></>}
+                        </div>
+                      )}
                       {r.note && <div className="text-xs text-amber-700 mt-1">{r.note}</div>}
                     </td>
                     <td className="px-4 py-3 text-right tabular-nums">{n(r.lines.length)}</td>
@@ -409,15 +513,81 @@ export default function MxResolver() {
           with no answer are left out of the download rather than guessed at.
         </p>
       )}
+
+      <History reloadAt={historyAt} />
     </div>
   );
+}
+
+/** What has been fed in before, newest first. */
+function History({ reloadAt }: { reloadAt: number }) {
+  const [runs, setRuns] = useState<Run[] | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    api<{ runs: Run[] }>('/api/mx/runs')
+      .then((r) => { if (live) { setRuns(r.runs); setFailed(false); } })
+      .catch(() => { if (live) setFailed(true); });
+    return () => { live = false; };
+  }, [reloadAt]);
+
+  if (failed) return <p className="text-xs text-slate-500">Could not load the history.</p>;
+  if (runs === null) return null;
+
+  return (
+    <div className="space-y-2">
+      <h2 className="text-sm font-medium">Previously</h2>
+      {runs.length === 0 ? (
+        <p className="text-sm text-slate-500">Nothing yet. Files you start show up here.</p>
+      ) : (
+        <div className="rounded-xl border border-slate-200 overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="text-xs text-slate-500 border-b border-slate-200">
+              <tr>
+                <th className="text-left font-medium px-4 py-2.5">When</th>
+                <th className="text-left font-medium px-4 py-2.5">File</th>
+                <th className="text-right font-medium px-4 py-2.5">Addresses</th>
+                <th className="text-right font-medium px-4 py-2.5">New domains</th>
+                <th className="text-right font-medium px-4 py-2.5">Deliverable</th>
+              </tr>
+            </thead>
+            <tbody>
+              {runs.map((r) => (
+                <tr key={r.id} className="border-b border-slate-100 last:border-0">
+                  <td className="px-4 py-2.5 whitespace-nowrap text-slate-500">{when(r.startedAt)}</td>
+                  <td className="px-4 py-2.5 break-all">{r.filename}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{n(r.addresses)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums text-slate-500">{n(r.newDomains)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">
+                    {r.deliverable === null
+                      ? <span className="text-slate-400">unfinished</span>
+                      : <span className="font-medium">{n(r.deliverable)}</span>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** "4 Dec, 09:53" — short, and in the reader's own timezone. */
+function when(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString(undefined, {
+    day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+  });
 }
 
 function Progress({ row, done, total }: { row: Row; done: number; total: number }) {
   const pct = total === 0 ? 0 : Math.round((done / total) * 100);
   const label =
     row.state === 'ready'    ? 'not started'
-  : row.state === 'queueing' ? `queueing ${n(done)} of ${n(total)}`
+  : row.state === 'queueing' ? `queueing ${n(row.queued)} new`
   : row.state === 'done'     ? 'every domain has an answer'
   :                            `${n(done)} of ${n(total)} resolved`;
   return (

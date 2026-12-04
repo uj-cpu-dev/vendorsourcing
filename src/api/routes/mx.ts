@@ -8,6 +8,9 @@ import { withUser } from '../../lib/db.js';
  *   POST /api/mx/domains    queue domain names for resolving
  *   GET  /api/mx/status     how many are waiting, and what the answers are
  *   POST /api/mx/verdicts   the answers for a given set of domains
+ *   POST /api/mx/runs       record that a file was fed in
+ *   POST /api/mx/runs/:id   fill in that run's totals once it finishes
+ *   GET  /api/mx/runs       the last 50 runs, newest first
  *
  * NO ADDRESSES ARE SENT HERE, and that is the design rather than an
  * accident. The browser reads the CSV, pulls out the distinct domains and
@@ -31,6 +34,20 @@ const DOMAIN_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61
 
 const body = z.object({
   domains: z.array(z.string()).max(MAX_PER_CALL),
+});
+
+// A filename is free text from a file dialog, so it is clipped rather
+// than validated. It is only ever rendered as text.
+const runStart = z.object({
+  filename:    z.string().min(1).max(300),
+  addresses:   z.number().int().min(0),
+  domains:     z.number().int().min(0),
+  newDomains:  z.number().int().min(0),
+});
+
+const runDone = z.object({
+  deliverable: z.number().int().min(0),
+  dead:        z.number().int().min(0),
 });
 
 function clean(raw: string[]): string[] {
@@ -112,4 +129,75 @@ export default async function mxRoutes(app: FastifyInstance): Promise<void> {
       return { verdicts };
     });
   });
+
+  // ── run history ────────────────────────────────────────────────────
+  // Opened when a file is started, closed when its last domain answers.
+  // A run left open means the tab was shut partway; that is information
+  // worth keeping, so it is not cleaned up.
+
+  app.post('/api/mx/runs', auth, async (req, reply) => {
+    const parsed = runStart.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'send { filename, addresses, domains, newDomains }',
+      });
+    }
+    const v = parsed.data;
+    return withUser(req.user!.sub, async (c) => {
+      const r = await c.query<{ id: string }>(
+        `insert into mx_run (filename, addresses, domains, new_domains)
+         values ($1, $2, $3, $4) returning id`,
+        [v.filename.slice(0, 300), v.addresses, v.domains, v.newDomains],
+      );
+      return { id: Number(r.rows[0]!.id) };
+    });
+  });
+
+  app.post('/api/mx/runs/:id', auth, async (req, reply) => {
+    const id = Number((req.params as { id?: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ error: 'bad run id' });
+    }
+    const parsed = runDone.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'send { deliverable, dead }' });
+    }
+    const v = parsed.data;
+    return withUser(req.user!.sub, async (c) => {
+      const r = await c.query(
+        `update mx_run
+            set deliverable = $2, dead = $3, finished_at = now()
+          where id = $1`,
+        [id, v.deliverable, v.dead],
+      );
+      if ((r.rowCount ?? 0) === 0) return reply.code(404).send({ error: 'no such run' });
+      return { ok: true };
+    });
+  });
+
+  app.get('/api/mx/runs', auth, async (req) =>
+    withUser(req.user!.sub, async (c) => {
+      const r = await c.query<{
+        id: string; filename: string; started_at: Date; finished_at: Date | null;
+        addresses: number; domains: number; new_domains: number;
+        deliverable: number | null; dead: number | null;
+      }>(
+        `select id, filename, started_at, finished_at,
+                addresses, domains, new_domains, deliverable, dead
+           from mx_run order by started_at desc limit 50`,
+      );
+      return {
+        runs: r.rows.map((x) => ({
+          id:          Number(x.id),
+          filename:    x.filename,
+          startedAt:   x.started_at,
+          finishedAt:  x.finished_at,
+          addresses:   x.addresses,
+          domains:     x.domains,
+          newDomains:  x.new_domains,
+          deliverable: x.deliverable,
+          dead:        x.dead,
+        })),
+      };
+    }));
 }
