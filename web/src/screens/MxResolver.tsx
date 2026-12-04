@@ -417,23 +417,53 @@ function Active({ onSaved }: { onSaved: () => void }) {
     setBusy(id);
     let key: string | undefined;
     let bytes: number | undefined;
+
+    /*
+     * Say what actually broke. The first version of this swallowed every
+     * failure into one sentence, which meant a bucket with no CORS rule
+     * looked exactly like a working one — an afternoon lost to an error
+     * the page already knew about. Each step below names its own.
+     */
+    let why = '';
+    let signed: { url: string | null; key: string } | null = null;
     try {
-      const u = await api<{ url: string | null; key: string }>(
+      signed = await api<{ url: string | null; key: string }>(
         `/api/mx/runs/${r.runId}/snapshot-url`, { method: 'POST' });
-      if (u.url) {
-        const blob = new Blob([body], { type: 'text/csv' });
-        const res = await fetch(u.url, {
+    } catch {
+      why = 'the server could not sign an upload link. It usually means the API '
+          + 'has no AWS credentials — on EC2 in a container, check the instance '
+          + 'metadata hop limit is 2.';
+    }
+
+    if (signed && signed.url) {
+      const blob = new Blob([body], { type: 'text/csv' });
+      let res: Response | null = null;
+      try {
+        res = await fetch(signed.url, {
           method: 'PUT',
           body: blob,
           headers: { 'Content-Type': 'text/csv' },
         });
-        if (!res.ok) throw new Error(String(res.status));
-        key = u.key;
-        bytes = blob.size;
+      } catch {
+        // A cross-origin PUT that never gets a response is a CORS
+        // rejection far more often than it is a dead network.
+        why = 'the browser could not reach S3 at all. That is almost always the '
+            + "bucket's CORS rule — it has to allow PUT from this site.";
       }
-    } catch {
+      if (res && !res.ok) {
+        why = res.status === 403
+          ? 'S3 refused the upload (403). The signature or the region does not match.'
+          : `S3 refused the upload (${res.status}).`;
+      }
+      if (res && res.ok) { key = signed.key; bytes = blob.size; }
+    } else if (signed && !signed.url) {
+      why = 'snapshot storage is switched off on the server.';
+    }
+
+    if (why) {
       setRows((rs) => rs.map((x) => x.id === id
-        ? { ...x, note: 'saved here, but the copy to S3 did not go up' } : x));
+        ? { ...x, note: `The file saved here, but the copy for History did not: ${why}` }
+        : x));
     }
     try {
       await api(`/api/mx/runs/${r.runId}`, {
